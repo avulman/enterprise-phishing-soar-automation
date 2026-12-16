@@ -49,14 +49,17 @@ Enrichmentincludes:
   - Geographic and ASN attribution metadata
   - File hash intelligence correlation
 
-7. **Deterministic Risk Scoring Engine**: A rule-based scoring engine adds weighted points for each indicator that threat intelligence flags as malicious. An indicator is flagged when VirusTotal reports at least 10 malicious + suspicious engine detections.
+7. **Deterministic Risk Scoring Engine**: A rule-based scoring engine adds weighted points for each indicator that threat intelligence flags as malicious. A VirusTotal signal fires when VirusTotal reports at least 10 malicious + suspicious engine detections; the AbuseIPDB signal fires when an IP's abuse confidence score is 75 or higher.
 
    | Signal (per flagged indicator) | Points |
    |---|---|
-   | Attachment SHA256 | +50 |
-   | URL | +40 |
-   | Domain | +35 |
-   | Sender-path IP | +15 |
+   | Attachment SHA256 (VirusTotal) | +50 |
+   | URL (VirusTotal) | +40 |
+   | Domain (VirusTotal) | +35 |
+   | Header IP (VirusTotal) | +15 |
+   | Header IP (AbuseIPDB confidence >= 75) | +15 |
+
+   The two IP signals are independent, so one IP flagged by both sources adds 30 points.
 
    The score (capped at 100) maps to one of three verdicts:
 

@@ -69,7 +69,7 @@ def process_ips(ip: str):
             "vt_tier": vt_tier,         # CLEAN, MALICIOUS (VT gated), or ERROR
             "vt_reported": reported,    # malicious+suspicious
             "vt_total": total,
-            "abuse_score": abuse_score, # informational only
+            "abuse_score": abuse_score, # AbuseIPDB abuseConfidenceScore (scored in analysis/scoring_engine.py)
             "abuse_failed": abuse_failed,
         }
     }
