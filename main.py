@@ -230,7 +230,6 @@ def _format_scoring_block(verdict_obj: dict) -> str:
     lines.append("")
     lines.append(f"Overall Score: {verdict_obj.get('score')}")
     lines.append(f"Verdict      : {verdict_obj.get('verdict')}")
-    lines.append(f"Confidence   : {verdict_obj.get('confidence')}")
     lines.append("Reasons      :")
     reasons = verdict_obj.get("reasons") or []
     if reasons:
@@ -534,7 +533,7 @@ def main():
                 # build ServiceNow incident short description
                 short_desc = (
                     f"[PhishSOAR] {verdict_obj['verdict'].upper()} "
-                    f"(score={verdict_obj['score']}, conf={verdict_obj['confidence']}) "
+                    f"(score={verdict_obj['score']}) "
                     f"Subject: {original.get('subject','')}"
                 )
 

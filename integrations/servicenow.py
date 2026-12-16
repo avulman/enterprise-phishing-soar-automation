@@ -117,9 +117,14 @@ def create_incident(
     url = f"{SN_INSTANCE.rstrip('/')}/api/now/table/incident"
 
     sev = (severity or "").lower().strip()
+    # impact/urgency per verdict tier (default ServiceNow priority matrix: 1/1 = Critical, 2/2 = Moderate, 3/3 = Planning)
     if sev == "malicious":
         impact = "1"
         urgency = "1"
+    elif sev == "needs_review":
+        # an enrichment lookup failed, so the email could not be cleared: analyst must re-check
+        impact = "2"
+        urgency = "2"
     else:
         # clean
         impact = "3"
