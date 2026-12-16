@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, UTC
 from typing import Dict, Any, List
 
+from config import validate_env
 from auth.graph_auth import get_access_token
 
 from enrichment.errors import record_failure
@@ -46,14 +47,9 @@ POLL_INTERVAL_SECONDS = 5
 REQUEST_TIMEOUT = 15
 GRAPH_URL = "https://graph.microsoft.com/v1.0"
 
-PHISHING_MAILBOX = "phishinginbox@tenant.onmicrosoft.com"
 REPORTED_FOLDER = "Reported Emails"
 PROCESSED_FOLDER = "Processed"
 
-# whietlist mailbox from similar email hunt
-HUNT_EXCLUDE_MAILBOXES = {
-    "phishinginbox@tenant.onmicrosoft.com",
-}
 
 # ISO-8601 compliance SOC-grade logging time format
 def now() -> str:
@@ -280,6 +276,13 @@ def main():
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ")
     logging.Formatter.converter = time.gmtime
 
+    # fail fast with a clear message if any required environment variable is missing
+    validate_env()
+
+    # reporting mailbox that receives report wrappers; also excluded from the org-wide hunt results
+    phishing_mailbox = os.environ["MAILBOX"].strip().lower()
+    hunt_exclude_mailboxes = {phishing_mailbox}
+
     print(f"[{now()}] Phish SOAR worker starting...")
 
     # load previously processed wrapper email IDs mapped to ServiceNow ticket IDs to prevent duplication
@@ -293,7 +296,7 @@ def main():
     while True:
         try:
             # retrieve all messages in 'Reported Emails' folder
-            messages = list_messages_in_folder(token, PHISHING_MAILBOX, REPORTED_FOLDER)
+            messages = list_messages_in_folder(token, phishing_mailbox, REPORTED_FOLDER)
 
             # if no messages found, wait and retry polling
             if not messages:
@@ -318,7 +321,7 @@ def main():
                     continue
 
                 # retrieve full wrapper email metadata from MS Graph
-                wrapper_full = fetch_full_message(token, PHISHING_MAILBOX, wrapper_id)
+                wrapper_full = fetch_full_message(token, phishing_mailbox, wrapper_id)
                 if not wrapper_full:
                     continue
 
@@ -492,7 +495,7 @@ def main():
                     filtered_matches = []
                     for m in matches:
                         mbx = (m.get("mailbox") or "").strip().lower()
-                        if mbx and mbx in HUNT_EXCLUDE_MAILBOXES:
+                        if mbx and mbx in hunt_exclude_mailboxes:
                             continue
                         filtered_matches.append(m)
 
@@ -588,10 +591,10 @@ def main():
                 print(f"[{now()}] [ServiceNow] Created incident: {number}")
 
                 # move processed wrapper email to the 'Processed Folder' to prevent reprocessing
-                processed_folder_id = resolve_top_level_folder_id(token, PHISHING_MAILBOX, PROCESSED_FOLDER)
+                processed_folder_id = resolve_top_level_folder_id(token, phishing_mailbox, PROCESSED_FOLDER)
                 if processed_folder_id:
                     try:
-                        move_message_to_folder(token, PHISHING_MAILBOX, wrapper_id, processed_folder_id)
+                        move_message_to_folder(token, phishing_mailbox, wrapper_id, processed_folder_id)
                         print(f"[{now()}] [Graph] Moved wrapper email to folder: '{PROCESSED_FOLDER}'")
                     except Exception as e:
                         print(f"[{now()}] [WARN] Failed moving wrapper to processed folder: {e}")

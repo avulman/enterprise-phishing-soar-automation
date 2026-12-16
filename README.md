@@ -130,12 +130,18 @@ Cloud Accounts:
 - AbuseIPDB API Key
 
 Local Execution Environment:
-- Ubuntu Server 22.04 LTS
+- Python 3.11 or newer (the code uses `datetime.UTC`; Ubuntu 22.04's default Python 3.10 is too old, Ubuntu 24.04 LTS ships 3.12)
 - VirtualBox or VMWare
 - Minimum 2 CPU cores
 - 4 GB RAM
 - 40 GB disk
-Run SOAR engine with 'python3 main.py'
+
+Install and run:
+```bash
+pip install -r requirements.txt
+cp .env.example .env   # then fill in every required value
+python3 main.py
+```
 
 Mailboxes (add licenses: Exchange Online):
 john.silly@yourtenant.onmicrosoft.com
@@ -150,23 +156,24 @@ Add Mail.Read and Mail.ReadWrite permissions.
 Client Secret:
 Save secret value to enable OAuth authentication.
 
-Store secrets in environment variables (.env file).
+Store secrets in environment variables in a `.env` file (gitignored). Copy `.env.example`, which lists every variable below. On startup, `main.py` checks the required variables and exits with a message naming any that are missing or empty.
 
-Example `.env` file:
-# Azure / Microsoft Graph
-TENANT_ID="..."
-CLIENT_ID="..."
-CLIENT_SECRET="..."
-MAILBOX="reportedemails@yourtenant.onmicrosoft.com"
-
-# ServiceNow
-SN_INSTANCE="https://devXXXXX.service-now.com"
-SN_CLIENT_ID="..."
-SN_CLIENT_SECRET="..."
-
-# Threat Intelligence
-VT_API_KEY="..."
-ABUSEIPDB_API_KEY="..."
+| Variable | Required | Purpose |
+|---|---|---|
+| `TENANT_ID` | yes | Azure AD tenant (Directory) ID |
+| `CLIENT_ID` | yes | App Registration client ID |
+| `CLIENT_SECRET` | yes | App Registration client secret value |
+| `MAILBOX` | yes | Reporting mailbox that receives the report wrapper emails (e.g. `reportedemails@yourtenant.onmicrosoft.com`); also excluded from the org-wide hunt |
+| `SN_INSTANCE` | yes | ServiceNow instance URL (e.g. `https://devXXXXX.service-now.com`) |
+| `SN_CLIENT_ID` | yes | ServiceNow OAuth client ID |
+| `SN_CLIENT_SECRET` | yes | ServiceNow OAuth client secret |
+| `VIRUSTOTAL_API_KEY` | yes | VirusTotal API v3 key |
+| `ABUSEIPDB_API_KEY` | yes | AbuseIPDB API v2 key |
+| `SN_OAUTH_SCOPE` | no | ServiceNow OAuth scope, if your OAuth application requires one |
+| `SN_OAUTH_TOKEN_URL` | no | ServiceNow token endpoint (default `{SN_INSTANCE}/oauth_token.do`) |
+| `HUNT_ALL_USERS_MAX` | no | Maximum mailboxes searched by the org-wide hunt (default 500) |
+| `HUNT_CANDIDATES_PER_MAILBOX` | no | Search results examined per mailbox (default 25) |
+| `HUNT_MAX_HITS_TOTAL` | no | Maximum matches collected across all mailboxes (default 250) |
 
 ---
 
