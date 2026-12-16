@@ -1,10 +1,15 @@
 # Enterprise Phishing SOAR Automation
 
-This is the documentation for a fully automated, enterprise-grade Security Orchestration, Automation, and Response (SOAR) pipeline for phishing incident triage and response within Microsoft 365 environments. This system programmatically ingests user-reported phishing submissions, reconstructs original email artifacts at the RFC 5322 level, performs deterministic and intelligence-driven indicator analysis, computes risk scoring based on multi-source threat intelligence, suggests remediation actions, and orchestrates automated incident creation and containment workflows via ServiceNow.
+A Security Orchestration, Automation, and Response (SOAR) pipeline for phishing triage in Microsoft 365. When a user reports a phishing email, the engine locates the original message in the reporter's mailbox through Microsoft Graph, extracts its indicators, enriches them with VirusTotal and AbuseIPDB, and scores the email as `malicious`, `needs_review`, or `clean`. For malicious emails it hunts for similar messages across every mailbox in the tenant and builds a list of recommended remediation actions. Every analyzed email results in a ServiceNow incident containing the full analysis.
 
-The platform is designed with production-grade principles including a modular design, idempotent processing, state persistence, fault tolerance, API rate-limit awareness, and least-privilege access control, enabling continuous and scalable autonomous phishing response operations.
+Design choices:
+- Modular stages (ingest, analysis, enrichment, scoring, hunting, response, ticketing), each in its own package
+- Duplicate-safe processing through a persisted ticket map and a 'Processed' folder
+- Fail-closed enrichment: if a threat-intelligence lookup fails, the email can never be scored `clean`
+- Microsoft Graph throttling (HTTP 429) during the org-wide hunt is handled with `Retry-After` backoff
+- All credentials come from environment variables; none are stored in source code
 
-This system also constructs a solid foundation for future scalability of logic and integration, allowing for even more advanced detection, scoring, and actionability. Recommended actions can be integrated with Defensive security tools to automatically perform containment and remediation actions. Some use cases include: automatically identifying if a malicious URL was navigated to in the environment, blocking a sender address from sending additional mail to user inboxes, or even remediating (deleting) similar malicious emails from user inboxes.
+Recommended actions are written into the ServiceNow incident for an analyst to carry out. They are structured so they can later be wired into defensive tooling, for example blocking a sender in Exchange, blocking a malicious hash in EDR, checking proxy logs for visits to a phishing URL, or deleting the matching emails from user inboxes.
 
 ---
 
@@ -17,39 +22,33 @@ This system also constructs a solid foundation for future scalability of logic a
 ## End-to-end lifecycle
 
 When a user reports a suspicious email in Outlook:
-1. **Report Submission and Wrapper Generation**: Microsoft Defender for Office 365 encapsulates the reported message inside a structured "report wrapper" email and delivers it to a designated reporting mailbox. In enterprise environments, this is monitored by security analysts. This wrapper contains the original message as an RFC 822 (.eml) attachment along with reporting metadata.
 
-2. **Mailbox Routing and Isolation**: Exchange Online mailbox rules automatically route report wrappers into a dedicated processing folder (e.g., Reported Emails), ensuring seperation from normal mail flow and enabling deterministic monitoring.
+1. **Report Submission**: Microsoft Defender for Office 365 (user-reported message settings) delivers a "report wrapper" email to the reporting mailbox configured in `MAILBOX`. The engine reads two things from the wrapper: its sender (the reporting user) and its subject, which has the form `Phishing: <report id>|<reporter address>|(<original subject>) ...` (`Junk:` reports are also accepted). If the wrapper's sender is not usable, the reporter address from the subject is used.
+
+2. **Mailbox Routing**: An Exchange Online mailbox rule moves report wrappers into a top-level folder named 'Reported Emails' in the reporting mailbox, separating them from normal mail flow. A second top-level folder, 'Processed', receives wrappers after they have been handled.
 
 3. **Message Detection**: The SOAR engine polls the reporting mailbox's top-level 'Reported Emails' folder every 5 seconds through Microsoft Graph (`GET /users/{mailbox}/mailFolders/{id}/messages`, following `@odata.nextLink` pagination). Duplicate processing is prevented in two ways: each wrapper's Graph message ID is recorded in a local state file (`state/servicenow_tickets.json`) once its ServiceNow incident is created, and IDs already in that file are skipped; and processed wrappers are moved to the 'Processed' folder so they are no longer listed. The state file is reloaded at startup and after any loop error.
 
-4. **Forensic Email Reconstruction**: The original message is extracted from the wrapper's .eml attachment and parsed at the RFC 5322 and MIME layer, enabling full forensic reconstruction including:
-  - Complete SMTP header chain
-  - Authentication verdicts (SPF, DKIM, DMARC)
-  - Message metadata and envelope fields
-  - MIME mody structure
-  - Embedded URLs and artifacts
-  - Attachments and encoded content
-This reconstruction enables accurate attribution analysis and sender infrastructure tracing.
+4. **Locating the Original Email**: Reported emails are moved to the reporter's Deleted Items folder. The engine searches that folder through Graph `$search` for the original subject (up to 15 candidates) and picks the best match: an exact subject match first, then a partial match, then the most recent. It then fetches the full message through Graph: subject, sender, received time, body, the complete internet message header set, and attachments.
 
-5. **Indicator Extraction and Normalization**: The engine performs deterministic indicator extraction across headers, body content, and attachments, identifying and normalizing:
-  - Fully qualified URLs
-  - Domains and subdomains
-  - Sender and embedded email addresses
-  - IPv4 and IPv6 addresses extracted from SMTP routing chains
-  - File hashes (SHA256) computed from attachment payloads
+5. **Header Analysis**: From the message headers the engine extracts:
+   - SPF, DKIM, and DMARC results from the `Authentication-Results` header
+   - The `Received` hop chain and the IP addresses at each hop
+   - Every valid IPv4 and IPv6 address that appears in any header value
 
-6. **Threat Intelligence Enrichment**: Extracted indicators are enriched via external threat intelligence platforms to provide real-world reputation context:
-  - VirusTotal API v3
-  - AbuseIPDB repuation database
-Enrichmentincludes:
-  - Detection counts across antivirus engines
-  - Malicious/suspicious verdict aggregation
-  - Infrastructure abuse confidence scoring
-  - Geographic and ASN attribution metadata
-  - File hash intelligence correlation
+6. **Indicator Extraction**: The engine collects the indicators that are sent for enrichment:
+   - URLs found in the body
+   - Domains found in the body or in those URLs, normalized (lowercased, `www.` removed)
+   - IP addresses found in the headers
+   - SHA256 hashes computed from the bytes of each file attachment
 
-7. **Deterministic Risk Scoring Engine**: A rule-based scoring engine adds weighted points for each indicator that threat intelligence flags as malicious. A VirusTotal signal fires when VirusTotal reports at least 10 malicious + suspicious engine detections; the AbuseIPDB signal fires when an IP's abuse confidence score is 75 or higher.
+   URLs and domains on the allowlist in `analysis/url_filter.py` (for example `microsoft.com` and `google.com`) are skipped.
+
+7. **Threat Intelligence Enrichment**:
+   - **VirusTotal API v3**: URLs, domains, header IPs, and attachment hashes. The engine reads each indicator's last analysis statistics (malicious, suspicious, harmless, and undetected engine counts).
+   - **AbuseIPDB API v2** (`/check`, reports from the last 90 days): header IPs. The engine reads the abuse confidence score, total report count, country, and ISP.
+
+8. **Deterministic Risk Scoring Engine**: A rule-based scoring engine adds weighted points for each indicator that threat intelligence flags as malicious. A VirusTotal signal fires when VirusTotal reports at least 10 malicious + suspicious engine detections; the AbuseIPDB signal fires when an IP's abuse confidence score is 75 or higher.
 
    | Signal (per flagged indicator) | Points |
    |---|---|
@@ -73,50 +72,44 @@ Enrichmentincludes:
 
    The engine returns the score, the verdict, and the reasons behind it: one line per scoring signal and one line per failed lookup naming the source and the error. All thresholds and weights live in `config.py`.
 
-8. **Automated Incident Creation (ServiceNow integration)**: Upon classification, the system automatically generates a structural incident within ServiceNow using OAuth2 authenticated REST API integration.
-Incident payload includes:
-  - Reporter identity
-  - Sender attribution
-  - Subject and timestamps
-  - Indicator analysis results
-  - Threat intelligence findings
-  - Risk score and classification verdict
-  - Full forensic analysis summary
-This ensures immediate SOC visbility and standardized incident tracking.
+9. **Org-wide Similar Email Hunt** (`malicious` only): The engine lists user mailboxes through Graph `/users` (up to `HUNT_ALL_USERS_MAX`, default 500) and searches each one for messages with exactly the same subject or exactly the same sender address as the reported email. For each match it fetches the message headers and records which of the original email's `Received` IPs also appear in the match. The hunt stops after `HUNT_MAX_HITS_TOTAL` matches (default 250) and never searches the reporting mailbox. If Graph throttles a request, the hunt waits for the `Retry-After` interval (1 to 30 seconds) and retries.
 
-9. **Post-Processing and State Persistence**: Following successful processing, wrapper emails are moved into a dedicated 'Processed' folder to prevent duplicate analysis and ensure deterministic workflow execution.
-    Processing state is persisted locally using structured state tracking files, enabling:
-  - Crash recovery
-  - Idempotent reprocessing prevention
-  - Continuous exceution across restarts
+10. **Recommended Actions** (`malicious` only): The engine builds a list of:
+    - **Block Sender**: the reported email's sender address
+    - **Block Domain**: each domain with at least 10 VirusTotal detections
+    - **Delete Email**: the reporter's copy and every hunt match, identified by mailbox, received time, subject, and Graph message ID
+
+11. **Incident Creation (ServiceNow)**: For every analyzed email, whatever the verdict, the engine creates an incident through the ServiceNow Table API (`POST /api/now/table/incident`), authenticated with an OAuth2 client-credentials token that is cached until shortly before it expires. The incident contains:
+    - **Short description**: `[PhishSOAR] <VERDICT> (score=<n>) Subject: <original subject>`
+    - **Description**: the reporter, the original sender, subject, received time, and message ID, the wrapper details, SPF/DKIM/DMARC results, the hop chain, every enrichment result, the scoring block with its reasons, and for malicious emails the affected users from the hunt and the recommended actions
+    - **Category / subcategory**: Security / Email
+    - **Impact and urgency**: set from the verdict (see the table above)
+
+12. **Post-processing**: After the incident is created, the wrapper's Graph message ID is saved to `state/servicenow_tickets.json` and the wrapper is moved to the 'Processed' folder.
 
 ---
 
-## Engine on Display:
-In under 10 seconds:
+## Engine on Display
+
+A run against a demo tenant: the reported email is detected, analyzed, and enriched, and a malicious domain triggers the org-wide hunt.
 <img width="1787" height="1527" alt="1" src="https://github.com/user-attachments/assets/3ad29506-6ce2-438a-85a0-00d28b937646" />
 <img width="1792" height="1368" alt="2" src="https://github.com/user-attachments/assets/4c283eca-30ca-479d-b650-57438642e89f" />
 
-The email gets relocated to the 'Processed' folder in the email reports inbox:
-<img width="1088" height="407" alt="3" src="https://github.com/user-attachments/assets/e0cc9f21-ce04-4168-9b6a-99a2200044ad" />
-
-A ServiceNow incident ticket gets created with prepopulated fields, ready for analyst analysis. At this stage, additional logic can be built out to integrate with security tools to perform actions such as block malicious hashes in EDR, block network traffic to/from a malicious sender IP, investigate if any users have navigated to the phishing URL within the phishing email, and much, much more.
+The ServiceNow incident is created with its fields filled in and the full analysis in the description, ready for an analyst.
 <img width="1665" height="961" alt="4" src="https://github.com/user-attachments/assets/67faa512-fdde-4985-95e1-5b55d8e398d2" />
 
 ---
 
 ## Tech Stack
 
-Core technologies used:
-
-- Python 3  (primary runtime)
-- Microsoft Graph API (Exchange Online Access)
-- Microsoft Defender for Office 365
-- ServiceNow REST API (incident management)  
-- VirusTotal API v3  
-- AbuseIPDB API 
-- OAuth2 Client Credentials authentication (Azure AD)
-- Exchange Online mailbox infrastructure
+- Python 3.11+
+- Microsoft Graph API (Exchange Online mailbox access, user enumeration)
+- Microsoft Defender for Office 365 (user-reported message wrappers)
+- ServiceNow Table API (incident management)
+- VirusTotal API v3
+- AbuseIPDB API v2
+- MSAL (OAuth2 client-credentials authentication to Microsoft Entra ID / Azure AD)
+- pytest (test suite)
 
 ---
 
@@ -148,13 +141,15 @@ john.silly@yourtenant.onmicrosoft.com
 lebronjames@yourtenant.onmicrosoft.com
 reportedemails@yourtenant.onmicrosoft.com
 
-Azure App Registration and Microsoft Graph Authentication:
-Azure Application Registration allows the SOAR engine to authenticate to Microsoft Graph using OAuth2 Client Credentials flow.
-Acquire Client ID and Tenant ID.
-Add Mail.Read and Mail.ReadWrite permissions.
+Reporting mailbox setup:
+- In Microsoft Defender, set the user-reported message destination to the reporting mailbox (`MAILBOX`).
+- In the reporting mailbox, create the top-level folders 'Reported Emails' and 'Processed', and a mailbox rule that moves report wrappers into 'Reported Emails'.
 
-Client Secret:
-Save secret value to enable OAuth authentication.
+Azure App Registration and Microsoft Graph Authentication:
+The app registration lets the SOAR engine authenticate to Microsoft Graph with the OAuth2 client-credentials flow.
+- Note the Client ID and Tenant ID.
+- Add the application permissions `Mail.ReadWrite` and `User.Read.All` and grant admin consent (see Security Model below).
+- Create a client secret and save its value.
 
 Store secrets in environment variables in a `.env` file (gitignored). Copy `.env.example`, which lists every variable below. On startup, `main.py` checks the required variables and exits with a message naming any that are missing or empty.
 
@@ -194,18 +189,24 @@ The pytest suite mocks every external API (Microsoft Graph, VirusTotal, AbuseIPD
 
 ## Security Model and Access Control
 
-Required Microsoft Graph permissions:
-Mail.Read (Application) - read access to reporting mailbox
-Mail.ReadWrite (Application) - post-processing message state management
-Exchange Application Access Policies can be applied to restrict mailbox access scope.
-All authentication is performed using secure OAuth2 Client Credentials flow.
+Microsoft Graph application permissions:
+| Permission | Used for |
+|---|---|
+| `Mail.ReadWrite` | Reading report wrappers and reported emails, searching mailboxes during the hunt, reading attachments, and moving wrappers to 'Processed' (includes read access) |
+| `User.Read.All` | Listing user mailboxes for the org-wide hunt |
+
+Application permissions apply tenant-wide, which the org-wide hunt relies on to search every mailbox. If you restrict mailbox access with an Exchange Application Access Policy or RBAC for Applications, the scope must include every mailbox the hunt should search, as well as the reporting mailbox.
+
+Authentication:
+- Microsoft Graph: OAuth2 client-credentials flow through MSAL
+- ServiceNow: OAuth2 client-credentials grant
+- VirusTotal and AbuseIPDB: API keys sent in request headers
 
 ServiceNow Service Account:
 Dedicated ServiceNow account (svc_soar) was provisioned to enable secure, programmatic incident creation.
 The 'itil' role was assigned to create incident records, read incident metadata/status, and update incident fields.
 ACL was configured to restrict the service account to the incident table (incident) via the Table API (/api/now/table/incident)
 
-No credentials are stored in source code (no basic authentication).
+No credentials are stored in source code (no basic authentication); all secrets are read from environment variables.
 
---- 
-
+---
