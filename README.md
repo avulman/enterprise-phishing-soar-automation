@@ -49,12 +49,26 @@ Enrichmentincludes:
   - Geographic and ASN attribution metadata
   - File hash intelligence correlation
 
-7. **Deterministic Risk Scoring Engine**: A custom scoring engine applies weighted scoring logic based on enrichment results, attachment reputation, and infrastructure risk indicators.
-The scoring engine produces:
-  - Numerical risk score
-  - Deterministic verdict classification (SAFE/SUSPICIOUS/MALICIOUS)
-  - Confidence score
-  - Evidence-based justification reasons
+7. **Deterministic Risk Scoring Engine**: A rule-based scoring engine adds weighted points for each indicator that threat intelligence flags as malicious. An indicator is flagged when VirusTotal reports at least 10 malicious + suspicious engine detections.
+
+   | Signal (per flagged indicator) | Points |
+   |---|---|
+   | Attachment SHA256 | +50 |
+   | URL | +40 |
+   | Domain | +35 |
+   | Sender-path IP | +15 |
+
+   The score (capped at 100) maps to one of three verdicts:
+
+   | Verdict | Rule | ServiceNow impact / urgency |
+   |---|---|---|
+   | `malicious` | score ≥ 5 | 1 / 1 |
+   | `needs_review` | score < 5 and at least one enrichment lookup failed | 2 / 2 |
+   | `clean` | score < 5 and every enrichment lookup succeeded | 3 / 3 |
+
+   Enrichment fails closed: a missing API key, timeout, HTTP 429, any other non-200 response, or a malformed response from a threat-intelligence source, or an attachment that cannot be retrieved or decoded, means the email cannot be `clean`. Malicious evidence still produces `malicious`. A VirusTotal 404 (indicator never seen) is treated as no data, not as a failure.
+
+   The engine returns the score, the verdict, and the reasons behind it: one line per scoring signal and one line per failed lookup naming the source and the error. All thresholds and weights live in `config.py`.
 
 8. **Automated Incident Creation (ServiceNow integration)**: Upon classification, the system automatically generates a structural incident within ServiceNow using OAuth2 authenticated REST API integration.
 Incident payload includes:
