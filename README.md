@@ -28,7 +28,7 @@ Automated triage for user-reported phishing in Microsoft 365. When a user report
 
 ## Scoring
 
-Each indicator flagged by threat intelligence adds points. VirusTotal flags an indicator at 10 or more malicious + suspicious detections; AbuseIPDB flags an IP at an abuse confidence score of 75 or more.
+Each indicator flagged by threat intelligence adds points; an indicator that isn't flagged adds nothing. VirusTotal flags an indicator at 10 or more malicious + suspicious detections (1 to 9 detections add 0). AbuseIPDB flags an IP at an abuse confidence score of 75 or more.
 
 | Signal | Points |
 |---|---|
@@ -44,7 +44,17 @@ Each indicator flagged by threat intelligence adds points. VirusTotal flags an i
 | `needs_review` | score < 5 and a lookup failed | 2 / 2 |
 | `clean` | score < 5 and every lookup succeeded | 3 / 3 |
 
-A lookup fails on a missing API key, timeout, HTTP 429, any other non-200 response, a malformed response, or an attachment that can't be retrieved or decoded. Each failure is logged and listed in the ticket with its source and reason. A VirusTotal 404 (indicator never seen) counts as no data. Scores are capped at 100, and all thresholds and weights live in [`config.py`](config.py).
+**In practice, any single flagged indicator makes an email `malicious`.** The smallest signal is worth 15 points and the threshold is 5, so a score is either 0 (nothing flagged) or 15 and up; a score from 1 to 14 can't occur. The number shows how much evidence was found:
+
+| Example | Score | Verdict |
+|---|---|---|
+| Nothing flagged, every lookup succeeded | 0 | `clean` |
+| Nothing flagged, VirusTotal rate-limited a lookup | 0 | `needs_review` |
+| One IP flagged by AbuseIPDB | 15 | `malicious` |
+| One URL flagged by VirusTotal | 40 | `malicious` |
+| A flagged URL and its flagged domain | 75 | `malicious` |
+
+`needs_review` never comes from the score itself; it means a lookup failed and nothing else was flagged. A lookup fails on a missing API key, timeout, HTTP 429, any other non-200 response, a malformed response, or an attachment that can't be retrieved or decoded. Each failure is logged and listed in the ticket with its source and reason. A VirusTotal 404 (indicator never seen) counts as no data. Scores are capped at 100, and all thresholds and weights live in [`config.py`](config.py).
 
 ## Demo
 
