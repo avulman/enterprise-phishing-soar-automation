@@ -21,7 +21,7 @@ When a user reports a suspicious email in Outlook:
 
 2. **Mailbox Routing and Isolation**: Exchange Online mailbox rules automatically route report wrappers into a dedicated processing folder (e.g., Reported Emails), ensuring seperation from normal mail flow and enabling deterministic monitoring.
 
-3. **Message Detection**: The SOAR engine continuously monitors the reporting mailbox using Microsoft Graph delta queries (/messages/delta), enabling efficient incremental synchronization without reprocessing previously analyzed messages. This ensures idempotent processing, efficient API utilization, stateless runtime safety with persisted state recovery.
+3. **Message Detection**: The SOAR engine polls the reporting mailbox's top-level 'Reported Emails' folder every 5 seconds through Microsoft Graph (`GET /users/{mailbox}/mailFolders/{id}/messages`, following `@odata.nextLink` pagination). Duplicate processing is prevented in two ways: each wrapper's Graph message ID is recorded in a local state file (`state/servicenow_tickets.json`) once its ServiceNow incident is created, and IDs already in that file are skipped; and processed wrappers are moved to the 'Processed' folder so they are no longer listed. The state file is reloaded at startup and after any loop error.
 
 4. **Forensic Email Reconstruction**: The original message is extracted from the wrapper's .eml attachment and parsed at the RFC 5322 and MIME layer, enabling full forensic reconstruction including:
   - Complete SMTP header chain
