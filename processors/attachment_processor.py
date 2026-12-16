@@ -6,6 +6,7 @@ from typing import Dict, Any, List, Optional
 import requests
 
 from core.enrich import enrich_hash
+from enrichment.errors import EnrichmentError, record_failure
 
 GRAPH_URL = "https://graph.microsoft.com/v1.0"
 REQUEST_TIMEOUT = 15
@@ -119,11 +120,15 @@ def process_attachments_for_email(
                         "sha256": None,
                         "virustotal": None,
                         "score": None,
-                        "verdict": "NON_FILE_ATTACHMENT"
+                        "verdict": "NON_FILE_ATTACHMENT",
+                        "errors": [],  # item/reference attachments are not scanned by design: no signal
                     })
                     continue
 
         if not content_b64:
+            # the file could not be retrieved, so it was never checked: fail closed
+            errors = []
+            record_failure(errors, "graph", f"attachment:{name}", "attachment content could not be retrieved")
             results.append({
                 "filename": name,
                 "contentType": ctype,
@@ -131,13 +136,17 @@ def process_attachments_for_email(
                 "sha256": None,
                 "virustotal": None,
                 "score": None,
-                "verdict": "NO_BYTES"
+                "verdict": "NO_BYTES",
+                "errors": errors,
             })
             continue
 
         try:
             raw = base64.b64decode(content_b64)
         except Exception:
+            # the file could not be decoded, so it was never checked: fail closed
+            errors = []
+            record_failure(errors, "attachment", f"attachment:{name}", "base64 content could not be decoded")
             results.append({
                 "filename": name,
                 "contentType": ctype,
@@ -145,13 +154,30 @@ def process_attachments_for_email(
                 "sha256": None,
                 "virustotal": None,
                 "score": None,
-                "verdict": "DECODE_ERROR"
+                "verdict": "DECODE_ERROR",
+                "errors": errors,
             })
             continue
 
         sha256 = _sha256_bytes(raw)
 
-        enriched = enrich_hash(sha256)
+        try:
+            enriched = enrich_hash(sha256)
+        except EnrichmentError as e:
+            errors = []
+            record_failure(errors, e.source, f"sha256:{sha256}", e.reason)
+            results.append({
+                "filename": name,
+                "contentType": ctype,
+                "size": size,
+                "sha256": sha256,
+                "virustotal": None,
+                "score": None,
+                "verdict": "ENRICHMENT_ERROR",
+                "errors": errors,
+            })
+            continue
+
         vt_stats = (enriched.get("virustotal") or {}).get("stats")
         vt_score = (enriched.get("virustotal") or {}).get("score") or {}
         vt_raw = (enriched.get("virustotal") or {}).get("raw")
@@ -166,7 +192,8 @@ def process_attachments_for_email(
             "sha256": sha256,
             "virustotal": vt_raw,
             "score": vt_score,
-            "verdict": verdict
+            "verdict": verdict,
+            "errors": [],
         })
 
     # return attachment results for scoring and ticket output
