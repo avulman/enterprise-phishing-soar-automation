@@ -1,46 +1,44 @@
 # analysis/scoring_engine.py
 from typing import List, Dict, Any, Optional
 
-# if final score is >= this integer, classify the email as malicious
-MALICIOUS_THRESHOLD_SCORE = 10
+from config import (
+    MALICIOUS_MIN_SCORE,
+    MAX_SCORE,
+    VT_DETECTIONS_MALICIOUS_THRESHOLD,
+    WEIGHT_ATTACHMENT_VT,
+    WEIGHT_URL_VT,
+    WEIGHT_DOMAIN_VT,
+    WEIGHT_IP_VT,
+)
 
-# VirusTotal "detections" threshold: malicious + suspicious counts >= 10 indicates high risk
-VT_DETECTIONS_MALICIOUS_THRESHOLD = 10
+VERDICT_MALICIOUS = "malicious"
+VERDICT_NEEDS_REVIEW = "needs_review"
+VERDICT_CLEAN = "clean"
 
 
-# convert score to an int and clamp it into a min/max range of [0, 100]
+# convert score to an int and clamp it into a min/max range of [0, MAX_SCORE]
 def _clamp_score(score: int) -> int:
     try:
         s = int(score)
     except Exception:
         s = 0
-    return max(0, min(s, 100))
+    return max(0, min(s, MAX_SCORE))
 
-# convert a numeric score and reasons into a final verdict object
+# convert a numeric score and reasons into a final verdict object (tiers are defined in config.py)
 # fail closed: if any enrichment lookup failed, the email can never be "clean" (malicious evidence still wins)
 def _finalize_verdict(score: int, reasons: List[str], enrichment_failed: bool) -> Dict[str, Any]:
     score = _clamp_score(score)
 
-    if score >= MALICIOUS_THRESHOLD_SCORE:
-        return {
-            "score": score,
-            "verdict": "malicious",
-            "confidence": 95,
-            "reasons": reasons or [],
-        }
-
-    if enrichment_failed:
-        return {
-            "score": score,
-            "verdict": "needs_review",
-            "confidence": None,
-            "reasons": reasons or [],
-        }
+    if score >= MALICIOUS_MIN_SCORE:
+        verdict = VERDICT_MALICIOUS
+    elif enrichment_failed:
+        verdict = VERDICT_NEEDS_REVIEW
+    else:
+        verdict = VERDICT_CLEAN
 
     return {
         "score": score,
-        "verdict": "clean",
-        "confidence": 70,
+        "verdict": verdict,
         "reasons": reasons or [],
     }
 
@@ -76,31 +74,32 @@ def score_email(
 
     score = 0
     reasons: List[str] = []
+    threshold = VT_DETECTIONS_MALICIOUS_THRESHOLD
 
     # attachment scoring
     for a in att_results:
         verdict = (a.get("verdict") or "").upper().strip()
         if verdict == "MALICIOUS":
-            score += 50
-            reasons.append("+50: Attachment VT detections >= 10 (malicious)")
+            score += WEIGHT_ATTACHMENT_VT
+            reasons.append(f"+{WEIGHT_ATTACHMENT_VT}: Attachment VT detections >= {threshold} ({a.get('filename') or '(attachment)'})")
 
     # URL scoring
     for u in url_vt_summaries:
         url_val = u.get("url") or "(url)"
         reported = _vt_reported_from_summary(u)
 
-        if reported >= VT_DETECTIONS_MALICIOUS_THRESHOLD:
-            score += 40
-            reasons.append(f"+40: URL VT detections={reported} (>=10) ({url_val})")
+        if reported >= threshold:
+            score += WEIGHT_URL_VT
+            reasons.append(f"+{WEIGHT_URL_VT}: URL VT detections={reported} (>={threshold}) ({url_val})")
 
     # domain scoring
     for d in domain_vt_summaries:
         dom_val = d.get("domain") or "(domain)"
         reported = _vt_reported_from_summary(d)
 
-        if reported >= VT_DETECTIONS_MALICIOUS_THRESHOLD:
-            score += 35
-            reasons.append(f"+35: Domain VT detections={reported} (>=10) ({dom_val})")
+        if reported >= threshold:
+            score += WEIGHT_DOMAIN_VT
+            reasons.append(f"+{WEIGHT_DOMAIN_VT}: Domain VT detections={reported} (>={threshold}) ({dom_val})")
 
     # IP scoring
     for ipr in ip_rep_summaries:
@@ -109,9 +108,9 @@ def score_email(
             vt_stats = ipr.get("virustotal")
             reported = _vt_reported_from_stats(vt_stats)
 
-            if ip and reported >= VT_DETECTIONS_MALICIOUS_THRESHOLD:
-                score += 15
-                reasons.append(f"+15: IP VT detections={reported} (>=10) ({ip})")
+            if ip and reported >= threshold:
+                score += WEIGHT_IP_VT
+                reasons.append(f"+{WEIGHT_IP_VT}: IP VT detections={reported} (>={threshold}) ({ip})")
         except Exception:
             continue
 

@@ -7,10 +7,10 @@ import requests
 
 from core.enrich import enrich_hash
 from enrichment.errors import EnrichmentError, record_failure
+from config import VT_DETECTIONS_MALICIOUS_THRESHOLD
 
 GRAPH_URL = "https://graph.microsoft.com/v1.0"
 REQUEST_TIMEOUT = 15
-VT_DETECTIONS_MALICIOUS_THRESHOLD = 10
 
 
 # URL-encode mailbox/UPN to safely use Graph API URL

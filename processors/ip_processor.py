@@ -3,7 +3,7 @@ from enrichment.virustotal import vt_lookup_ip, vt_score_verdict
 from enrichment.abuseipdb import abuseipdb_lookup
 from enrichment.errors import EnrichmentError, record_failure
 
-VT_DETECTIONS_MALICIOUS_THRESHOLD = 10
+from config import VT_DETECTIONS_MALICIOUS_THRESHOLD
 
 
 # extract and compute useful totals from VirusTotal stats object

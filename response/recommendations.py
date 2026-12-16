@@ -1,6 +1,8 @@
 # response/recommendations.py
 from typing import Dict, Any, List, Optional
 
+from config import VT_DETECTIONS_MALICIOUS_THRESHOLD
+
 
 # normalize an email-like string to a consistent lowercase/trimmed form
 def _norm_email(s: str) -> str:
@@ -24,7 +26,7 @@ def _vt_reported_from_summary(summary: Dict[str, Any]) -> int:
 # convert an attachment processor verdict into a detection-like number for gating decisions
 def _attachment_vt_reported(att: Dict[str, Any]) -> int:
     v = (att or {}).get("verdict") or ""
-    return 10 if v.strip().upper() == "MALICIOUS" else 0
+    return VT_DETECTIONS_MALICIOUS_THRESHOLD if v.strip().upper() == "MALICIOUS" else 0
 
 
 # build a list of "Delete Email" action dicts for the reporter and any affected users from the org-wide hunt
@@ -104,7 +106,7 @@ def build_recommended_actions(
         dom = _safe(d.get("domain") or "").lower()
         if not dom:
             continue
-        if _vt_reported_from_summary(d) >= 10:
+        if _vt_reported_from_summary(d) >= VT_DETECTIONS_MALICIOUS_THRESHOLD:
             block_domains.append(dom)
 
     block_senders = sorted(set([x for x in block_senders if x]))
