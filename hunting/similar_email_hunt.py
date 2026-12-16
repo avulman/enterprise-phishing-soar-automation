@@ -1,4 +1,5 @@
 # hunting/similar_email_hunt.py
+import os
 import time
 import requests
 from datetime import datetime, UTC
@@ -9,11 +10,10 @@ from analysis.header_analyzer import analyze_headers
 GRAPH_URL = "https://graph.microsoft.com/v1.0"
 REQUEST_TIMEOUT = 15
 
-# mailboxes that should never be searched
-EXCLUDED_HUNT_MAILBOXES = {
-    "phishingreports@tenant.onmicrosoft.com",
-    "phishinginbox@tenant.onmicrosoft.com",
-}
+# mailboxes that should never be searched: the reporting mailbox configured in MAILBOX
+def _excluded_hunt_mailboxes() -> set:
+    mbx = (os.getenv("MAILBOX") or "").strip().lower()
+    return {mbx} if mbx else set()
 
 
 # URL-encode user/mailbox for safe insertion into Graph URL path segments
@@ -107,7 +107,7 @@ def list_users_upns(token: str, max_users: int = 500) -> Tuple[List[str], Dict[s
         for u in vals:
             upn = (u.get("userPrincipalName") or "").strip().lower()
             if upn and "@" in upn:
-                if upn in EXCLUDED_HUNT_MAILBOXES:
+                if upn in _excluded_hunt_mailboxes():
                     continue
                 upns.append(upn)
                 if len(upns) >= max_users:
@@ -140,7 +140,7 @@ def _search_mailbox_candidates_aqs(
     top: int = 25
 ) -> List[Dict[str, Any]]:
     mbx = (mailbox or "").strip().lower()
-    if mbx in EXCLUDED_HUNT_MAILBOXES:
+    if mbx in _excluded_hunt_mailboxes():
         return []
 
     user_seg = _encode_user(mbx)
@@ -169,7 +169,7 @@ def _search_mailbox_candidates_aqs(
 # fetch message's headers for later IP matching against original sender IP set
 def _fetch_headers_for_message(token: str, mailbox: str, message_id: str) -> Optional[Dict[str, Any]]:
     mbx = (mailbox or "").strip().lower()
-    if mbx in EXCLUDED_HUNT_MAILBOXES:
+    if mbx in _excluded_hunt_mailboxes():
         return None
 
     user_seg = _encode_user(mbx)
@@ -221,7 +221,7 @@ def hunt_similar_emails_orgwide(
     targets, enum_diag = list_users_upns(token, max_users=max_users)
     targets_mode = "all"
 
-    targets = [t for t in targets if t and "@" in t and t not in EXCLUDED_HUNT_MAILBOXES]
+    targets = [t for t in targets if t and "@" in t and t not in _excluded_hunt_mailboxes()]
     q_subject_exact = f'subject:"{_aqs_escape(subj_raw)}"' if subj_raw else ""
     q_sender_exact = f"from:{sender}" if sender else ""
 
@@ -233,7 +233,7 @@ def hunt_similar_emails_orgwide(
         if len(matches) >= max_hits_total:
             break
 
-        if mbx in EXCLUDED_HUNT_MAILBOXES:
+        if mbx in _excluded_hunt_mailboxes():
             continue
 
         try:
@@ -312,7 +312,7 @@ def hunt_similar_emails_orgwide(
         mid = (m.get("message_id") or "").strip()
         if not mbx or not mid:
             continue
-        if mbx in EXCLUDED_HUNT_MAILBOXES:
+        if mbx in _excluded_hunt_mailboxes():
             continue
         dedup[(mbx, mid)] = m
     matches = list(dedup.values())
@@ -325,7 +325,7 @@ def hunt_similar_emails_orgwide(
         "targets_mode": targets_mode,
         "targets_count": len(targets),
         "fallback_used": False,
-        "excluded_mailboxes": sorted(list(EXCLUDED_HUNT_MAILBOXES)),
+        "excluded_mailboxes": sorted(list(_excluded_hunt_mailboxes())),
         "enumeration_diag": enum_diag,
         "search": {
             "subject": subj_raw,
