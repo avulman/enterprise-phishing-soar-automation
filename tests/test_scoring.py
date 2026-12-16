@@ -59,26 +59,53 @@ def test_failed_lookup_without_malicious_evidence_is_needs_review():
 
 
 @pytest.mark.parametrize(
-    "kwargs, expected_score",
+    "kwargs, expected_score, expected_verdict",
     [
-        ({"att_results": [_attachment("MALICIOUS")]}, config.WEIGHT_ATTACHMENT_VT),
-        ({"url_vt_summaries": [_url(10)]}, config.WEIGHT_URL_VT),
-        ({"domain_vt_summaries": [_domain(10)]}, config.WEIGHT_DOMAIN_VT),
-        ({"ip_rep_summaries": [_ip(vt_reported=10)]}, config.WEIGHT_IP_VT),
-        ({"ip_rep_summaries": [_ip(abuse_score=config.ABUSEIPDB_SCORE_THRESHOLD)]}, config.WEIGHT_IP_ABUSEIPDB),
+        ({"att_results": [_attachment("MALICIOUS")]}, config.WEIGHT_ATTACHMENT_VT, "malicious"),
+        ({"url_vt_summaries": [_url(10)]}, config.WEIGHT_URL_VT, "malicious"),
+        ({"domain_vt_summaries": [_domain(10)]}, config.WEIGHT_DOMAIN_VT, "malicious"),
+        ({"ip_rep_summaries": [_ip(vt_reported=10)]}, config.WEIGHT_IP_VT, "needs_review"),
+        ({"ip_rep_summaries": [_ip(abuse_score=config.ABUSEIPDB_SCORE_THRESHOLD)]}, config.WEIGHT_IP_ABUSEIPDB, "needs_review"),
     ],
     ids=["attachment", "url", "domain", "ip_virustotal", "ip_abuseipdb"],
 )
-def test_each_signal_alone_is_malicious(kwargs, expected_score):
+def test_each_signal_alone(kwargs, expected_score, expected_verdict):
+    # attachment, URL and domain hits are strong evidence; a single IP-reputation hit only warrants review
     verdict = score_email(**kwargs)
     assert verdict["score"] == expected_score
-    assert verdict["verdict"] == "malicious"
+    assert verdict["verdict"] == expected_verdict
     assert len(verdict["reasons"]) == 1
 
 
-def test_malicious_threshold_is_read_from_config():
-    assert config.MALICIOUS_MIN_SCORE == 5
-    assert score_email(url_vt_summaries=[_url(10)])["score"] >= config.MALICIOUS_MIN_SCORE
+def test_band_thresholds_are_documented_values():
+    assert config.MALICIOUS_MIN_SCORE == 30
+    assert config.NEEDS_REVIEW_MIN_SCORE == 15
+
+
+@pytest.mark.parametrize(
+    "score, failed, expected",
+    [
+        (0, False, "clean"),
+        (14, False, "clean"),
+        (15, False, "needs_review"),
+        (29, False, "needs_review"),
+        (30, False, "malicious"),
+        (100, False, "malicious"),
+        (0, True, "needs_review"),
+        (15, True, "needs_review"),
+        (30, True, "malicious"),
+    ],
+)
+def test_score_bands(score, failed, expected):
+    from analysis.scoring_engine import _finalize_verdict
+
+    assert _finalize_verdict(score, [], enrichment_failed=failed)["verdict"] == expected
+
+
+def test_two_weak_ip_signals_corroborate_to_malicious():
+    verdict = score_email(ip_rep_summaries=[_ip(vt_reported=12, ip="203.0.113.10"), _ip(vt_reported=12, ip="203.0.113.11")])
+    assert verdict["score"] == 30
+    assert verdict["verdict"] == "malicious"
 
 
 @pytest.mark.parametrize("reported, verdict", [(9, "clean"), (10, "malicious")])
@@ -115,7 +142,7 @@ def test_abuseipdb_weight_and_threshold_are_documented_values():
 def test_abuseipdb_threshold(abuse_score, expected_score):
     verdict = score_email(ip_rep_summaries=[_ip(abuse_score=abuse_score)])
     assert verdict["score"] == expected_score
-    assert verdict["verdict"] == ("malicious" if expected_score else "clean")
+    assert verdict["verdict"] == ("needs_review" if expected_score else "clean")
 
 
 def test_abuseipdb_reason_names_score_and_ip():
@@ -126,6 +153,7 @@ def test_abuseipdb_reason_names_score_and_ip():
 def test_abuseipdb_and_virustotal_add_up_for_the_same_ip():
     verdict = score_email(ip_rep_summaries=[_ip(vt_reported=12, abuse_score=90)])
     assert verdict["score"] == config.WEIGHT_IP_VT + config.WEIGHT_IP_ABUSEIPDB == 30
+    assert verdict["verdict"] == "malicious"
     assert len(verdict["reasons"]) == 2
 
 
@@ -133,5 +161,5 @@ def test_abuseipdb_signal_end_to_end_from_processor(fake_get):
     fake_get(route(vt=respond(FakeResponse(200, vt_body(malicious=0))),
                    abuse=respond(FakeResponse(200, abuse_body(score=88, reports=40)))))
     verdict = score_email(ip_rep_summaries=[process_ips("203.0.113.10")])
-    assert verdict["verdict"] == "malicious"
+    assert verdict["verdict"] == "needs_review"
     assert verdict["score"] == 15

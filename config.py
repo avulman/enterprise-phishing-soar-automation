@@ -36,10 +36,11 @@ def validate_env() -> None:
 
 
 # --- Verdict tiers ---------------------------------------------------------------
-# malicious    : score >= MALICIOUS_MIN_SCORE
-# needs_review : score < MALICIOUS_MIN_SCORE and at least one enrichment lookup failed
-# clean        : score < MALICIOUS_MIN_SCORE and every enrichment lookup succeeded
-MALICIOUS_MIN_SCORE = 5
+# malicious    : score >= MALICIOUS_MIN_SCORE (strong or corroborated evidence)
+# needs_review : score >= NEEDS_REVIEW_MIN_SCORE (a single weak signal), or any enrichment lookup failed
+# clean        : score < NEEDS_REVIEW_MIN_SCORE and every enrichment lookup succeeded
+MALICIOUS_MIN_SCORE = 30
+NEEDS_REVIEW_MIN_SCORE = 15
 
 # --- VirusTotal ------------------------------------------------------------------
 # an indicator counts as malicious when VT malicious + suspicious engine detections reach this number
