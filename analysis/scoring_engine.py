@@ -16,8 +16,9 @@ def _clamp_score(score: int) -> int:
         s = 0
     return max(0, min(s, 100))
 
-# convert a numeric score and reasons into a final veridct object (malicious vs clean) with confidence
-def _finalize_clean_or_malicious(score: int, reasons: List[str]) -> Dict[str, Any]:
+# convert a numeric score and reasons into a final verdict object
+# fail closed: if any enrichment lookup failed, the email can never be "clean" (malicious evidence still wins)
+def _finalize_verdict(score: int, reasons: List[str], enrichment_failed: bool) -> Dict[str, Any]:
     score = _clamp_score(score)
 
     if score >= MALICIOUS_THRESHOLD_SCORE:
@@ -25,6 +26,14 @@ def _finalize_clean_or_malicious(score: int, reasons: List[str]) -> Dict[str, An
             "score": score,
             "verdict": "malicious",
             "confidence": 95,
+            "reasons": reasons or [],
+        }
+
+    if enrichment_failed:
+        return {
+            "score": score,
+            "verdict": "needs_review",
+            "confidence": None,
             "reasons": reasons or [],
         }
 
@@ -106,5 +115,26 @@ def score_email(
         except Exception:
             continue
 
+    # enrichment failures: every failed lookup is listed so the analyst sees which source failed and why
+    failures = _collect_failures(att_results, url_vt_summaries, domain_vt_summaries, ip_rep_summaries)
+    for f in failures:
+        reasons.append(
+            f"needs review: {f.get('source') or 'unknown'} lookup failed for "
+            f"{f.get('indicator') or '(indicator)'}: {f.get('reason') or 'unknown error'}"
+        )
+
     # convert score + reasons into final verdict object
-    return _finalize_clean_or_malicious(score, reasons)
+    return _finalize_verdict(score, reasons, enrichment_failed=bool(failures))
+
+
+# gather the "errors" entries recorded by the processors across all enrichment summaries
+def _collect_failures(*summary_groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    failures: List[Dict[str, Any]] = []
+    for group in summary_groups:
+        for summary in group:
+            for err in (summary or {}).get("errors") or []:
+                if isinstance(err, dict):
+                    failures.append(err)
+                else:
+                    failures.append({"reason": str(err)})
+    return failures

@@ -4,10 +4,13 @@ import time
 import requests
 import io
 import contextlib
+import logging
 from datetime import datetime, UTC
 from typing import Dict, Any, List
 
 from auth.graph_auth import get_access_token
+
+from enrichment.errors import record_failure
 
 from ingest.fetch_message import fetch_full_message
 from ingest.move_message import move_message_to_folder
@@ -164,7 +167,10 @@ def _print_scanned_ips(ip_rep_summaries: List[Dict[str, Any]]) -> None:
         country = pretty.get("country", "Unknown")
         isp = pretty.get("isp", "Unknown")
         print(f"{ip} [VirusTotal]: {vt_tier} - Detections: {vt_reported}/{vt_total}")
-        print(f"{ip} [AbuseIPDB ]: Score: {abuse_score} - Reports: {abuse_reports} - Country: {country} - ISP: {isp}")
+        if pretty.get("abuse_failed"):
+            print(f"{ip} [AbuseIPDB ]: ERROR - lookup failed")
+        else:
+            print(f"{ip} [AbuseIPDB ]: Score: {abuse_score} - Reports: {abuse_reports} - Country: {country} - ISP: {isp}")
 
 
 # print VirusTotal reputation verdicts and detection counts for all extracted URLs
@@ -257,6 +263,13 @@ def _impacted_users_summary(hunt: Dict[str, Any], max_users_in_title: int = 6) -
     return f"Affected={len(users)}: " + ", ".join(shown)
 
 
+# build a summary for an indicator whose processor raised unexpectedly, so the failure is scored (fail closed) instead of dropped
+def _failed_summary(key: str, value: str, source: str, e: Exception) -> Dict[str, Any]:
+    errors: List[Dict[str, Any]] = []
+    record_failure(errors, source, f"{key}:{value}", f"unexpected error: {type(e).__name__}: {e}")
+    return {key: value, "errors": errors, "pretty": {"vt_tier": "ERROR", "abuse_failed": key == "ip"}}
+
+
 # capture printed output from a function and return it as a string (SNow/Terminal output helper)
 def _capture_print(fn, *args, **kwargs) -> str:
     buf = io.StringIO()
@@ -265,6 +278,9 @@ def _capture_print(fn, *args, **kwargs) -> str:
     return buf.getvalue().rstrip()
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%Y-%m-%dT%H:%M:%SZ")
+    logging.Formatter.converter = time.gmtime
+
     print(f"[{now()}] Phish SOAR worker starting...")
 
     # load previously processed wrapper email IDs mapped to ServiceNow ticket IDs to prevent duplication
@@ -370,7 +386,7 @@ def main():
                         if res:
                             ip_rep_summaries.append(res)
                     except Exception as e:
-                        print(f"[WARN] IP enrichment failed for {ip}: {e}")
+                        ip_rep_summaries.append(_failed_summary("ip", ip, "ip_processor", e))
 
                 _print_scanned_ips(ip_rep_summaries)
 
@@ -413,7 +429,7 @@ def main():
                         if r:
                             url_vt_summaries.append(r)
                     except Exception as e:
-                        print(f"[WARN] URL enrichment failed for {u}: {e}")
+                        url_vt_summaries.append(_failed_summary("url", u, "url_processor", e))
 
                 _print_scanned_urls(url_vt_summaries)
 
@@ -425,7 +441,7 @@ def main():
                         if r:
                             domain_vt_summaries.append(r)
                     except Exception as e:
-                        print(f"[WARN] Domain enrichment failed for {d}: {e}")
+                        domain_vt_summaries.append(_failed_summary("domain", d, "domain_processor", e))
 
                 _print_scanned_domains(domain_vt_summaries)
 
@@ -437,8 +453,10 @@ def main():
                         email=original,
                     )
                 except Exception as e:
-                    print(f"[WARN] Attachment processing failed: {e}")
-                    att_results = []
+                    # attachments were not checked: record the failure so the verdict cannot be "clean"
+                    att_errors: List[Dict[str, Any]] = []
+                    record_failure(att_errors, "attachment_processor", "attachments", f"unexpected error: {type(e).__name__}: {e}")
+                    att_results = [{"filename": "(all attachments)", "verdict": "PROCESSING_ERROR", "errors": att_errors}]
 
                 _print_scanned_attachments(att_results)
 
