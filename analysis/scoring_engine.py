@@ -2,6 +2,7 @@
 from typing import List, Dict, Any, Optional
 
 from config import (
+    ABUSEIPDB_SCORE_THRESHOLD,
     MALICIOUS_MIN_SCORE,
     MAX_SCORE,
     VT_DETECTIONS_MALICIOUS_THRESHOLD,
@@ -9,6 +10,7 @@ from config import (
     WEIGHT_URL_VT,
     WEIGHT_DOMAIN_VT,
     WEIGHT_IP_VT,
+    WEIGHT_IP_ABUSEIPDB,
 )
 
 VERDICT_MALICIOUS = "malicious"
@@ -51,6 +53,14 @@ def _vt_reported_from_stats(stats: Any) -> int:
         mal = int(stats.get("malicious", 0) or 0)
         sus = int(stats.get("suspicious", 0) or 0)
         return mal + sus
+    except Exception:
+        return 0
+
+
+# return an AbuseIPDB abuseConfidenceScore as an int (0 when missing or malformed)
+def _abuse_confidence(value: Any) -> int:
+    try:
+        return int(value or 0)
     except Exception:
         return 0
 
@@ -111,6 +121,14 @@ def score_email(
             if ip and reported >= threshold:
                 score += WEIGHT_IP_VT
                 reasons.append(f"+{WEIGHT_IP_VT}: IP VT detections={reported} (>={threshold}) ({ip})")
+
+            # AbuseIPDB is a separate signal for the same IP (both can apply)
+            abuse_score = _abuse_confidence((ipr.get("abuseipdb") or {}).get("abuseConfidenceScore"))
+            if ip and abuse_score >= ABUSEIPDB_SCORE_THRESHOLD:
+                score += WEIGHT_IP_ABUSEIPDB
+                reasons.append(
+                    f"+{WEIGHT_IP_ABUSEIPDB}: IP AbuseIPDB confidence={abuse_score} (>={ABUSEIPDB_SCORE_THRESHOLD}) ({ip})"
+                )
         except Exception:
             continue
 

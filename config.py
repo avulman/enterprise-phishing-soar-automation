@@ -17,5 +17,10 @@ WEIGHT_URL_VT = 40
 WEIGHT_DOMAIN_VT = 35
 WEIGHT_IP_VT = 15
 
+# --- AbuseIPDB --------------------------------------------------------------------
+# a header IP counts as abusive when its AbuseIPDB abuseConfidenceScore (0-100) reaches this number
+ABUSEIPDB_SCORE_THRESHOLD = 75
+WEIGHT_IP_ABUSEIPDB = 15
+
 # the total score is capped at this value
 MAX_SCORE = 100
