@@ -177,6 +177,21 @@ Store secrets in environment variables in a `.env` file (gitignored). Copy `.env
 
 ---
 
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The pytest suite mocks every external API (Microsoft Graph, VirusTotal, AbuseIPDB, ServiceNow) and blocks real network access, so it needs no credentials. It covers:
+- Enrichment failures for both threat-intelligence sources (HTTP 429, other non-200 responses, timeouts, connection errors, malformed responses, missing API keys) producing `needs_review`, with the failed source and reason logged
+- Attachments that cannot be retrieved, decoded, or looked up producing `needs_review`
+- All three verdict tiers, each scoring signal and its weight, and the AbuseIPDB threshold and weighting
+- ServiceNow impact/urgency for each verdict, and the startup check for required environment variables
+
+---
+
 ## Security Model and Access Control
 
 Required Microsoft Graph permissions:
