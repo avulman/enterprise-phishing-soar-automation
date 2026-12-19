@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 TICKETS_FILE = Path("state/servicenow_tickets.json")
 
@@ -18,6 +19,15 @@ def load_ticket_map():
 def save_ticket_map(ticket_map: dict):
     # creates state/ folder if missing
     TICKETS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    
-    # convert dict -> JSON string and write the contents to the .json
-    TICKETS_FILE.write_text(json.dumps(ticket_map, indent=2))
+
+    # Close the temporary file before replacing the destination on Windows.
+    stream = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=TICKETS_FILE.parent, delete=False
+    )
+    temp_path = Path(stream.name)
+    try:
+        with stream:
+            json.dump(ticket_map, stream, indent=2)
+        temp_path.replace(TICKETS_FILE)
+    finally:
+        temp_path.unlink(missing_ok=True)
