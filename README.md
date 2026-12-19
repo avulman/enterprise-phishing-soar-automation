@@ -38,23 +38,27 @@ Each indicator flagged by threat intelligence adds points; an indicator that isn
 | Header IP (VirusTotal) | +15 |
 | Header IP (AbuseIPDB) | +15 |
 
-| Verdict | Rule | ServiceNow impact / urgency |
-|---|---|---|
-| `malicious` | score ≥ 5 | 1 / 1 |
-| `needs_review` | score < 5 and a lookup failed | 2 / 2 |
-| `clean` | score < 5 and every lookup succeeded | 3 / 3 |
+The total score sets the verdict:
 
-**In practice, any single flagged indicator makes an email `malicious`.** The smallest signal is worth 15 points and the threshold is 5, so a score is either 0 (nothing flagged) or 15 and up; a score from 1 to 14 can't occur. The number shows how much evidence was found:
+| Score | Verdict | ServiceNow impact / urgency |
+|---|---|---|
+| 0–14 | `clean` | 3 / 3 |
+| 15–29 | `needs_review` | 2 / 2 |
+| 30+ | `malicious` | 1 / 1 |
+
+A flagged attachment, URL, or domain is strong evidence on its own (35 points or more), so it makes the email `malicious`. A single IP-reputation hit (15) only warrants a review, and two corroborating IP signals (30) make the email `malicious`.
 
 | Example | Score | Verdict |
 |---|---|---|
-| Nothing flagged, every lookup succeeded | 0 | `clean` |
-| Nothing flagged, VirusTotal rate-limited a lookup | 0 | `needs_review` |
-| One IP flagged by AbuseIPDB | 15 | `malicious` |
-| One URL flagged by VirusTotal | 40 | `malicious` |
+| Nothing flagged | 0 | `clean` |
+| One IP flagged by AbuseIPDB | 15 | `needs_review` |
+| One IP flagged by both VirusTotal and AbuseIPDB | 30 | `malicious` |
+| One domain flagged by VirusTotal | 35 | `malicious` |
 | A flagged URL and its flagged domain | 75 | `malicious` |
 
-`needs_review` never comes from the score itself; it means a lookup failed and nothing else was flagged. A lookup fails on a missing API key, timeout, HTTP 429, any other non-200 response, a malformed response, or an attachment that can't be retrieved or decoded. Each failure is logged and listed in the ticket with its source and reason. A VirusTotal 404 (indicator never seen) counts as no data. Scores are capped at 100, and all thresholds and weights live in [`config.py`](config.py).
+**Fails closed:** if any lookup failed, an email that would otherwise be `clean` is marked `needs_review` instead. A lookup fails on a missing API key, timeout, HTTP 429, any other non-200 response, a malformed response, or an attachment that can't be retrieved or decoded. Each failure is logged and listed in the ticket with its source and reason. A VirusTotal 404 (indicator never seen) counts as no data.
+
+Scores are capped at 100. All thresholds and weights live in [`config.py`](config.py).
 
 ## Demo
 

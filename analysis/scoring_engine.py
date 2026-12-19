@@ -4,6 +4,7 @@ from typing import List, Dict, Any, Optional
 from config import (
     ABUSEIPDB_SCORE_THRESHOLD,
     MALICIOUS_MIN_SCORE,
+    NEEDS_REVIEW_MIN_SCORE,
     MAX_SCORE,
     VT_DETECTIONS_MALICIOUS_THRESHOLD,
     WEIGHT_ATTACHMENT_VT,
@@ -33,7 +34,7 @@ def _finalize_verdict(score: int, reasons: List[str], enrichment_failed: bool) -
 
     if score >= MALICIOUS_MIN_SCORE:
         verdict = VERDICT_MALICIOUS
-    elif enrichment_failed:
+    elif score >= NEEDS_REVIEW_MIN_SCORE or enrichment_failed:
         verdict = VERDICT_NEEDS_REVIEW
     else:
         verdict = VERDICT_CLEAN
