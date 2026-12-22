@@ -9,6 +9,8 @@ from analysis.header_analyzer import analyze_headers
 
 GRAPH_URL = "https://graph.microsoft.com/v1.0"
 REQUEST_TIMEOUT = 15
+# retries per request when Graph throttles (HTTP 429); after that the request is given up so the hunt can finish
+MAX_THROTTLE_RETRIES = 3
 
 # mailboxes that should never be searched: the reporting mailbox configured in MAILBOX
 def _excluded_hunt_mailboxes() -> set:
@@ -86,6 +88,7 @@ def list_users_upns(token: str, max_users: int = 500) -> Tuple[List[str], Dict[s
     params = {"$select": "userPrincipalName", "$top": 50}
 
     upns: List[str] = []
+    throttled = 0
     while url and len(upns) < max_users:
         status, data, hdrs = _graph_get(token, url, params=params)
         params = None
@@ -93,6 +96,10 @@ def list_users_upns(token: str, max_users: int = 500) -> Tuple[List[str], Dict[s
 
         if status == 429:
             diag["notes"].append("throttled_429")
+            throttled += 1
+            if throttled > MAX_THROTTLE_RETRIES:
+                diag["error"] = f"throttled (429) after {MAX_THROTTLE_RETRIES} retries; user list is incomplete"
+                break
             _sleep_backoff(hdrs)
             continue
 
@@ -137,7 +144,8 @@ def _search_mailbox_candidates_aqs(
     token: str,
     mailbox: str,
     aqs_query: str,
-    top: int = 25
+    top: int = 25,
+    _attempt: int = 0,
 ) -> List[Dict[str, Any]]:
     mbx = (mailbox or "").strip().lower()
     if mbx in _excluded_hunt_mailboxes():
@@ -157,8 +165,10 @@ def _search_mailbox_candidates_aqs(
     )
 
     if status == 429:
+        if _attempt >= MAX_THROTTLE_RETRIES:
+            raise RuntimeError(f"Graph search throttled (429) after {MAX_THROTTLE_RETRIES} retries")
         _sleep_backoff(hdrs)
-        return _search_mailbox_candidates_aqs(token, mailbox, aqs_query, top=top)
+        return _search_mailbox_candidates_aqs(token, mailbox, aqs_query, top=top, _attempt=_attempt + 1)
 
     if status != 200:
         return []
@@ -167,7 +177,7 @@ def _search_mailbox_candidates_aqs(
 
 
 # fetch message's headers for later IP matching against original sender IP set
-def _fetch_headers_for_message(token: str, mailbox: str, message_id: str) -> Optional[Dict[str, Any]]:
+def _fetch_headers_for_message(token: str, mailbox: str, message_id: str, _attempt: int = 0) -> Optional[Dict[str, Any]]:
     mbx = (mailbox or "").strip().lower()
     if mbx in _excluded_hunt_mailboxes():
         return None
@@ -180,8 +190,10 @@ def _fetch_headers_for_message(token: str, mailbox: str, message_id: str) -> Opt
 
     status, data, hdrs = _graph_get(token, url, params=None)
     if status == 429:
+        if _attempt >= MAX_THROTTLE_RETRIES:
+            return None  # match is kept without IP correlation
         _sleep_backoff(hdrs)
-        return _fetch_headers_for_message(token, mailbox, message_id)
+        return _fetch_headers_for_message(token, mailbox, message_id, _attempt=_attempt + 1)
 
     if status != 200:
         return None
