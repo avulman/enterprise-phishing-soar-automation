@@ -491,6 +491,7 @@ def main():
                         max_users=int(os.getenv("HUNT_ALL_USERS_MAX", "500") or "500"),
                         candidates_per_mailbox=int(os.getenv("HUNT_CANDIDATES_PER_MAILBOX", "25") or "25"),
                         max_hits_total=int(os.getenv("HUNT_MAX_HITS_TOTAL", "250") or "250"),
+                        timeout_seconds=int(os.getenv("HUNT_TIMEOUT_SECONDS", "600") or "600"),
                     )
 
                     # filter out whitelisted mailboxes from matches

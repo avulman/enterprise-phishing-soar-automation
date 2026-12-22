@@ -25,7 +25,7 @@ def graph(monkeypatch):
         return fake.responses(url, len(fake.calls))
 
     monkeypatch.setattr(hunt, "_graph_get", fake_graph_get)
-    monkeypatch.setattr(hunt, "_sleep_backoff", lambda headers: fake.sleeps.append(headers))
+    monkeypatch.setattr(hunt, "_sleep_backoff", lambda headers, deadline=None: fake.sleeps.append(headers))
     monkeypatch.setenv("MAILBOX", "reports@example.test")
     return fake
 

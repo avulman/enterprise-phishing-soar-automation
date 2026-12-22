@@ -11,6 +11,18 @@ GRAPH_URL = "https://graph.microsoft.com/v1.0"
 REQUEST_TIMEOUT = 15
 # retries per request when Graph throttles (HTTP 429); after that the request is given up so the hunt can finish
 MAX_THROTTLE_RETRIES = 3
+# default time budget for one org-wide hunt; when it runs out the hunt stops and reports what it found so far
+HUNT_TIMEOUT_SECONDS = 600
+
+
+class HuntTimeout(Exception):
+    """The org-wide hunt used up its time budget."""
+
+
+# raise HuntTimeout once the hunt's deadline (a time.monotonic() value) has passed
+def _check_deadline(deadline: Optional[float]) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise HuntTimeout("hunt time budget exhausted")
 
 # mailboxes that should never be searched: the reporting mailbox configured in MAILBOX
 def _excluded_hunt_mailboxes() -> set:
@@ -50,13 +62,16 @@ def _graph_get(
 
 
 # sleep using Retry-After (when present) with same bounds for backoff control
-def _sleep_backoff(headers: dict) -> None:
+def _sleep_backoff(headers: dict, deadline: Optional[float] = None) -> None:
     ra = headers.get("Retry-After")
     try:
         s = int(ra) if ra else 5
     except Exception:
         s = 5
-    time.sleep(min(max(s, 1), 30))
+    s = min(max(s, 1), 30)
+    if deadline is not None:
+        s = min(s, max(deadline - time.monotonic(), 0))  # never sleep past the hunt's deadline
+    time.sleep(s)
 
 
 # produce a compact error string from a Graph error payload
@@ -73,7 +88,7 @@ def _graph_error_brief(payload: dict) -> str:
 
 # enumerate user UPNs via Graph /users for org-wide hunts, returning (upns, diag_metadata)
 # in a proper enterprise environment, instead of querying all user's it would be more effective to run a query in MS Defender for o365
-def list_users_upns(token: str, max_users: int = 500) -> Tuple[List[str], Dict[str, Any]]:
+def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] = None) -> Tuple[List[str], Dict[str, Any]]:
 
     diag: Dict[str, Any] = {
         "endpoint": "/users",
@@ -90,6 +105,9 @@ def list_users_upns(token: str, max_users: int = 500) -> Tuple[List[str], Dict[s
     upns: List[str] = []
     throttled = 0
     while url and len(upns) < max_users:
+        if deadline is not None and time.monotonic() >= deadline:
+            diag["error"] = "hunt timed out while listing users; user list is incomplete"
+            break
         status, data, hdrs = _graph_get(token, url, params=params)
         params = None
         diag["status"] = status
@@ -100,7 +118,7 @@ def list_users_upns(token: str, max_users: int = 500) -> Tuple[List[str], Dict[s
             if throttled > MAX_THROTTLE_RETRIES:
                 diag["error"] = f"throttled (429) after {MAX_THROTTLE_RETRIES} retries; user list is incomplete"
                 break
-            _sleep_backoff(hdrs)
+            _sleep_backoff(hdrs, deadline)
             continue
 
         if status != 200:
@@ -146,6 +164,7 @@ def _search_mailbox_candidates_aqs(
     aqs_query: str,
     top: int = 25,
     _attempt: int = 0,
+    deadline: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     mbx = (mailbox or "").strip().lower()
     if mbx in _excluded_hunt_mailboxes():
@@ -160,6 +179,7 @@ def _search_mailbox_candidates_aqs(
         "$select": "id,subject,receivedDateTime,from,internetMessageId",
     }
 
+    _check_deadline(deadline)
     status, data, hdrs = _graph_get(
         token, url, params=params, headers_extra={"ConsistencyLevel": "eventual"}
     )
@@ -167,8 +187,8 @@ def _search_mailbox_candidates_aqs(
     if status == 429:
         if _attempt >= MAX_THROTTLE_RETRIES:
             raise RuntimeError(f"Graph search throttled (429) after {MAX_THROTTLE_RETRIES} retries")
-        _sleep_backoff(hdrs)
-        return _search_mailbox_candidates_aqs(token, mailbox, aqs_query, top=top, _attempt=_attempt + 1)
+        _sleep_backoff(hdrs, deadline)
+        return _search_mailbox_candidates_aqs(token, mailbox, aqs_query, top=top, _attempt=_attempt + 1, deadline=deadline)
 
     if status != 200:
         return []
@@ -177,7 +197,9 @@ def _search_mailbox_candidates_aqs(
 
 
 # fetch message's headers for later IP matching against original sender IP set
-def _fetch_headers_for_message(token: str, mailbox: str, message_id: str, _attempt: int = 0) -> Optional[Dict[str, Any]]:
+def _fetch_headers_for_message(
+    token: str, mailbox: str, message_id: str, _attempt: int = 0, deadline: Optional[float] = None
+) -> Optional[Dict[str, Any]]:
     mbx = (mailbox or "").strip().lower()
     if mbx in _excluded_hunt_mailboxes():
         return None
@@ -188,12 +210,13 @@ def _fetch_headers_for_message(token: str, mailbox: str, message_id: str, _attem
         "?$select=id,subject,from,receivedDateTime,internetMessageHeaders"
     )
 
+    _check_deadline(deadline)
     status, data, hdrs = _graph_get(token, url, params=None)
     if status == 429:
         if _attempt >= MAX_THROTTLE_RETRIES:
             return None  # match is kept without IP correlation
-        _sleep_backoff(hdrs)
-        return _fetch_headers_for_message(token, mailbox, message_id, _attempt=_attempt + 1)
+        _sleep_backoff(hdrs, deadline)
+        return _fetch_headers_for_message(token, mailbox, message_id, _attempt=_attempt + 1, deadline=deadline)
 
     if status != 200:
         return None
@@ -220,9 +243,13 @@ def hunt_similar_emails_orgwide(
     original_sender_ips: List[str],
     max_users: int = 5,
     candidates_per_mailbox: int = 25,
-    max_hits_total: int = 5
+    max_hits_total: int = 5,
+    timeout_seconds: float = HUNT_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
     started = now()
+    deadline = time.monotonic() + timeout_seconds
+    timed_out = False
+    mailboxes_searched = 0
 
     subj_raw = (original_subject or "").strip()
     subj_cmp = subj_raw.lower()
@@ -230,7 +257,9 @@ def hunt_similar_emails_orgwide(
     sender = (original_sender_email or "").strip().lower()
     ips_set = set([str(x).strip() for x in (original_sender_ips or []) if str(x).strip()])
 
-    targets, enum_diag = list_users_upns(token, max_users=max_users)
+    targets, enum_diag = list_users_upns(token, max_users=max_users, deadline=deadline)
+    if (enum_diag.get("error") or "").startswith("hunt timed out"):
+        timed_out = True
     targets_mode = "all"
 
     targets = [t for t in targets if t and "@" in t and t not in _excluded_hunt_mailboxes()]
@@ -242,7 +271,7 @@ def hunt_similar_emails_orgwide(
     per_mailbox_stats: List[Dict[str, Any]] = []
 
     for mbx in targets:
-        if len(matches) >= max_hits_total:
+        if timed_out or len(matches) >= max_hits_total:
             break
 
         if mbx in _excluded_hunt_mailboxes():
@@ -254,7 +283,7 @@ def hunt_similar_emails_orgwide(
             stats = {"mailbox": mbx, "subject_exact_hits": 0, "sender_exact_hits": 0}
 
             if q_subject_exact:
-                r1 = _search_mailbox_candidates_aqs(token, mbx, q_subject_exact, top=candidates_per_mailbox)
+                r1 = _search_mailbox_candidates_aqs(token, mbx, q_subject_exact, top=candidates_per_mailbox, deadline=deadline)
                 stats["subject_exact_hits"] = len(r1)
 
                 for c in r1:
@@ -270,7 +299,7 @@ def hunt_similar_emails_orgwide(
                     candidate_map[mid]["reasons"].add("subject_exact")
 
             if q_sender_exact:
-                r2 = _search_mailbox_candidates_aqs(token, mbx, q_sender_exact, top=candidates_per_mailbox)
+                r2 = _search_mailbox_candidates_aqs(token, mbx, q_sender_exact, top=candidates_per_mailbox, deadline=deadline)
                 stats["sender_exact_hits"] = len(r2)
 
                 for c in r2:
@@ -298,7 +327,12 @@ def hunt_similar_emails_orgwide(
                 c_subject = _subject_raw(c)
 
                 sender_ip_matches: List[str] = []
-                full = _fetch_headers_for_message(token, mbx, mid)
+                full = None
+                if not timed_out:
+                    try:
+                        full = _fetch_headers_for_message(token, mbx, mid, deadline=deadline)
+                    except HuntTimeout:
+                        timed_out = True  # this and the remaining matches are kept without IP correlation
                 if full:
                     findings = analyze_headers(full.get("internetMessageHeaders") or [])
                     received_ips = set(findings.get("all_received_ips") or findings.get("sender_ips") or [])
@@ -315,7 +349,13 @@ def hunt_similar_emails_orgwide(
                     "receivedDateTime": c.get("receivedDateTime"),
                 })
 
+            mailboxes_searched += 1
+
+        except HuntTimeout:
+            timed_out = True  # matches found so far are kept; remaining mailboxes are not searched
+            break
         except Exception as e:
+            mailboxes_searched += 1
             errors.append({"mailbox": mbx, "error": str(e)})
 
     dedup: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -336,6 +376,9 @@ def hunt_similar_emails_orgwide(
         "finished": finished,
         "targets_mode": targets_mode,
         "targets_count": len(targets),
+        "mailboxes_searched": mailboxes_searched,
+        "timed_out": timed_out,
+        "timeout_seconds": timeout_seconds,
         "fallback_used": False,
         "excluded_mailboxes": sorted(list(_excluded_hunt_mailboxes())),
         "enumeration_diag": enum_diag,
@@ -370,6 +413,11 @@ def format_affected_users(hunt: Dict[str, Any]) -> str:
     lines.append(f"Search Sender         : {((hunt.get('search') or {}).get('sender_email'))}")
     lines.append(f"Search Subject        : {((hunt.get('search') or {}).get('subject'))}")
     lines.append(f"Matches Found         : {hunt.get('matches_count')}")
+    if hunt.get("timed_out"):
+        lines.append(
+            f"Hunt Timed Out        : stopped after {hunt.get('timeout_seconds')}s, "
+            f"{hunt.get('mailboxes_searched')} of {hunt.get('targets_count')} mailboxes searched (results are partial)"
+        )
     lines.append("")
 
     lines.append("Search Queries Used:")
