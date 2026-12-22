@@ -295,6 +295,9 @@ def main():
     # continuously poll for newly reported phishing emails
     while True:
         try:
+            # refresh every cycle: Graph tokens expire after about an hour and a 401 does not raise
+            token = get_access_token()
+
             # retrieve all messages in 'Reported Emails' folder
             messages = list_messages_in_folder(token, phishing_mailbox, REPORTED_FOLDER)
 
