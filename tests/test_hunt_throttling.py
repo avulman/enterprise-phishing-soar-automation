@@ -18,7 +18,7 @@ def graph(monkeypatch):
 
     fake = FakeGraph()
 
-    def fake_graph_get(token, url, params=None, headers_extra=None):
+    def fake_graph_get(token, url, params=None, headers_extra=None, deadline=None):
         fake.calls.append(url)
         if len(fake.calls) > RUNAWAY:
             raise AssertionError("Graph request retried without limit")

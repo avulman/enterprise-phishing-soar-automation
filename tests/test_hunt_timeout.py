@@ -4,6 +4,7 @@
 import types
 
 import pytest
+import requests
 
 import hunting.similar_email_hunt as hunt
 
@@ -13,7 +14,9 @@ SENDER = "attacker@phish.example"
 
 @pytest.fixture
 def tenant(monkeypatch):
-    """Fake Graph tenant on a fake clock. Each Graph request takes .request_seconds of simulated time."""
+    """Fake Graph tenant on a fake clock. Each Graph request takes .request_seconds of simulated time
+    (a number, or a function of the URL and query parameters). A search whose query contains .search_times_out raises HuntTimeout,
+    as the real _graph_get does when its deadline-capped request timeout expires."""
     class Tenant:
         clock = 0.0
         request_seconds = 1.0
@@ -21,15 +24,19 @@ def tenant(monkeypatch):
         user_pages = None       # optional function(call_number) -> (status, json, headers) for /users
         phish_in = set()        # mailboxes holding a copy of the phish
         throttle_searches = False
+        search_times_out = None
         calls = 0
 
     t = Tenant()
 
-    def fake_graph_get(token, url, params=None, headers_extra=None):
+    def fake_graph_get(token, url, params=None, headers_extra=None, deadline=None):
         t.calls += 1
         if t.calls > 10_000:
             raise AssertionError("hunt never stopped")
-        t.clock += t.request_seconds
+        t.clock += t.request_seconds(url, params or {}) if callable(t.request_seconds) else t.request_seconds
+        query = (params or {}).get("$search", "")
+        if t.search_times_out and t.search_times_out in query:
+            raise hunt.HuntTimeout("hunt time budget exhausted during a Graph request")
         if "/users?" in url or url.endswith("/users"):
             if t.user_pages:
                 return t.user_pages(t.calls)
@@ -128,3 +135,74 @@ def test_hunt_within_budget_is_unchanged(tenant):
     assert result["mailboxes_searched"] == 5
     assert [m["mailbox"] for m in result["matches"]] == ["user3@example.test"]
     assert "Hunt Timed Out" not in hunt.format_affected_users(result)
+
+
+def test_timeout_during_sender_search_keeps_the_subject_match(tenant):
+    tenant.mailboxes = ["a@example.test"]
+    tenant.phish_in = {"a@example.test"}
+    tenant.search_times_out = "from:"  # the subject search finds the phish, then the sender search runs out of time
+
+    result = run_hunt(timeout_seconds=600)
+
+    assert result["timed_out"] is True
+    assert [m["match_type"] for m in result["matches"]] == ["subject_exact"]
+    assert result["mailboxes_searched"] == 0  # the mailbox was only partly searched
+
+
+def test_subject_match_kept_when_the_deadline_passes_before_the_sender_search(tenant):
+    tenant.mailboxes = ["a@example.test"]
+    tenant.phish_in = {"a@example.test"}
+    tenant.request_seconds = 10  # /users ends at 10s, subject search at 20s: the deadline has passed
+
+    result = run_hunt(timeout_seconds=20)
+
+    assert result["timed_out"] is True
+    assert [m["match_type"] for m in result["matches"]] == ["subject_exact"]
+
+
+def test_last_request_finishing_after_the_deadline_is_reported(tenant):
+    tenant.mailboxes = ["a@example.test"]
+    # the hunt's final request (the sender search) runs past the 5 second budget; no request follows it
+    tenant.request_seconds = lambda url, params: 15 if "from:" in params.get("$search", "") else 1
+
+    result = run_hunt(timeout_seconds=5)
+
+    assert tenant.clock > 5
+    assert result["timed_out"] is True
+
+
+@pytest.fixture
+def fixed_clock(monkeypatch):
+    monkeypatch.setattr(hunt, "time", types.SimpleNamespace(monotonic=lambda: 100.0, sleep=lambda s: None))
+
+
+def test_graph_request_timeout_is_capped_at_the_remaining_budget(fixed_clock, monkeypatch):
+    seen = []
+
+    class Resp:
+        status_code, headers, text = 200, {}, ""
+
+        def json(self):
+            return {}
+
+    def fake_get(url, headers=None, params=None, timeout=None):
+        seen.append(timeout)
+        return Resp()
+
+    monkeypatch.setattr(hunt.requests, "get", fake_get)
+    hunt._graph_get("token", "https://graph.example.test", deadline=103.0)  # 3 seconds left
+    hunt._graph_get("token", "https://graph.example.test", deadline=1000.0)  # plenty left
+    hunt._graph_get("token", "https://graph.example.test")  # outside a hunt
+
+    assert seen == [3.0, hunt.REQUEST_TIMEOUT, hunt.REQUEST_TIMEOUT]
+
+
+def test_graph_request_timing_out_at_the_deadline_raises_hunt_timeout(fixed_clock, monkeypatch):
+    def timing_out(url, headers=None, params=None, timeout=None):
+        raise requests.Timeout("read timed out")
+
+    monkeypatch.setattr(hunt.requests, "get", timing_out)
+    with pytest.raises(hunt.HuntTimeout):
+        hunt._graph_get("token", "https://graph.example.test", deadline=103.0)
+    with pytest.raises(requests.Timeout):  # an ordinary request timeout is not a hunt timeout
+        hunt._graph_get("token", "https://graph.example.test", deadline=1000.0)
