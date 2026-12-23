@@ -105,6 +105,7 @@ python3 main.py
 | `HUNT_ALL_USERS_MAX` | no | Mailboxes searched by the hunt (default 500) |
 | `HUNT_CANDIDATES_PER_MAILBOX` | no | Search results checked per mailbox (default 25) |
 | `HUNT_MAX_HITS_TOTAL` | no | Total matches collected (default 250) |
+| `HUNT_TIMEOUT_SECONDS` | no | Time limit for one hunt; it then stops and reports partial results (default 600) |
 
 ## Tests
 
