@@ -47,7 +47,7 @@ def test_failed_user_listing_is_shown_in_the_report(graph):
     text = hunt.format_affected_users(run_hunt())
 
     assert "User Listing Error    : HTTP 403: Authorization_RequestDenied: Insufficient privileges" in text
-    assert "Affected Users: unknown (not every mailbox was searched)" in text
+    assert "Affected Users: unknown (hunt results incomplete)" in text
     assert "Affected Users: none" not in text
 
 
@@ -120,3 +120,21 @@ def test_long_error_body_is_truncated_in_the_report(graph):
     line = next(l for l in hunt.format_affected_users(run_hunt()).splitlines() if l.startswith("User Listing Error"))
 
     assert len(line) < 400
+
+
+@pytest.mark.parametrize("record", [
+    {"userPrincipalName": 5},     # not a string
+    {"userPrincipalName": None},
+    {},                           # no userPrincipalName at all
+    None,                         # not an object
+    {"userPrincipalName": "no-at-sign"},
+])
+def test_malformed_user_record_is_reported_and_other_users_are_kept(graph, record):
+    graph.users = (200, {"value": [record, {"userPrincipalName": "a@example.test"}]}, {})
+
+    result = run_hunt()  # must not raise
+
+    assert result["targets_count"] == 1
+    text = hunt.format_affected_users(result)
+    assert "User Listing Error    : 1 user record(s) without a usable userPrincipalName" in text
+    assert "Affected Users: unknown (hunt results incomplete)" in text

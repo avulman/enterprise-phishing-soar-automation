@@ -58,7 +58,7 @@ def _graph_get(
     try:
         r = requests.get(url, headers=headers, params=params, timeout=timeout)
     except requests.Timeout as e:
-        if timeout < REQUEST_TIMEOUT:
+        if deadline is not None and time.monotonic() >= deadline:
             raise HuntTimeout("hunt time budget exhausted during a Graph request") from e
         raise
 
@@ -113,6 +113,7 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
 
     upns: List[str] = []
     throttled = 0
+    unusable = 0  # user records without a usable userPrincipalName
     while url and len(upns) < max_users:
         if deadline is not None and time.monotonic() >= deadline:
             diag["error"] = "hunt timed out while listing users; user list is incomplete"
@@ -150,17 +151,21 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
         diag["returned"] += len(vals)
 
         for u in vals:
-            if not isinstance(u, dict):
+            upn = u.get("userPrincipalName") if isinstance(u, dict) else None
+            upn = upn.strip().lower() if isinstance(upn, str) else ""
+            if "@" not in upn:
+                unusable += 1
                 continue
-            upn = (u.get("userPrincipalName") or "").strip().lower()
-            if upn and "@" in upn:
-                if upn in _excluded_hunt_mailboxes():
-                    continue
-                upns.append(upn)
-                if len(upns) >= max_users:
-                    break
+            if upn in _excluded_hunt_mailboxes():
+                continue
+            upns.append(upn)
+            if len(upns) >= max_users:
+                break
 
         url = data.get("@odata.nextLink")
+
+    if unusable and not diag["error"]:
+        diag["error"] = f"{unusable} user record(s) without a usable userPrincipalName; user list is incomplete"
 
     if not upns:
         diag["notes"].append("enumeration_succeeded_but_empty")
@@ -469,8 +474,8 @@ def format_affected_users(hunt: Dict[str, Any]) -> str:
     lines.append("")
 
     if not matches:
-        if listing_error or hunt.get("timed_out"):  # some mailboxes were never searched
-            lines.append("Affected Users: unknown (not every mailbox was searched)")
+        if listing_error or hunt.get("timed_out"):  # the hunt did not finish, so "none" would be an unsupported all-clear
+            lines.append("Affected Users: unknown (hunt results incomplete)")
         else:
             lines.append("Affected Users: none")
     else:

@@ -197,8 +197,12 @@ def test_graph_request_timeout_is_capped_at_the_remaining_budget(fixed_clock, mo
     assert seen == [3.0, hunt.REQUEST_TIMEOUT, hunt.REQUEST_TIMEOUT]
 
 
-def test_graph_request_timing_out_at_the_deadline_raises_hunt_timeout(fixed_clock, monkeypatch):
+def test_graph_request_timing_out_at_the_deadline_raises_hunt_timeout(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(hunt, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None))
+
     def timing_out(url, headers=None, params=None, timeout=None):
+        clock[0] += timeout  # the request waits out its whole timeout
         raise requests.Timeout("read timed out")
 
     monkeypatch.setattr(hunt.requests, "get", timing_out)
@@ -206,3 +210,12 @@ def test_graph_request_timing_out_at_the_deadline_raises_hunt_timeout(fixed_cloc
         hunt._graph_get("token", "https://graph.example.test", deadline=103.0)
     with pytest.raises(requests.Timeout):  # an ordinary request timeout is not a hunt timeout
         hunt._graph_get("token", "https://graph.example.test", deadline=1000.0)
+
+
+def test_ordinary_request_timeout_well_before_the_deadline_is_not_a_hunt_timeout(fixed_clock, monkeypatch):
+    def timing_out(url, headers=None, params=None, timeout=None):
+        raise requests.ConnectTimeout("connect timed out")
+
+    monkeypatch.setattr(hunt.requests, "get", timing_out)
+    with pytest.raises(requests.ConnectTimeout):  # 9 seconds of the hunt's budget remain
+        hunt._graph_get("token", "https://graph.example.test", deadline=109.0)
