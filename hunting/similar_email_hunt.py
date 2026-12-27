@@ -441,6 +441,9 @@ def format_affected_users(hunt: Dict[str, Any]) -> str:
     lines.append(f"Org Hunt Finished(UTC): {hunt.get('finished')}")
     lines.append(f"Targets Mode          : {hunt.get('targets_mode')}")
     lines.append(f"Targets Count         : {hunt.get('targets_count')}")
+    listing_error = (hunt.get("enumeration_diag") or {}).get("error")
+    if listing_error:  # mailboxes were missed, so "none" below does not mean nobody else received it
+        lines.append(f"User Listing Error    : {listing_error}")
     lines.append(f"Search Sender         : {((hunt.get('search') or {}).get('sender_email'))}")
     lines.append(f"Search Subject        : {((hunt.get('search') or {}).get('subject'))}")
     lines.append(f"Matches Found         : {hunt.get('matches_count')}")
