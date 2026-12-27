@@ -99,3 +99,30 @@ def test_refused_mailbox_search_is_reported_not_treated_as_no_results(graph):
     text = hunt.format_affected_users(result)
     assert "Affected Users: unknown (hunt results incomplete)" in text
     assert "Affected Users: none" not in text
+
+
+@pytest.mark.parametrize("failure", [
+    (400, {"error": {"code": "BadRequest", "message": "Syntax error in the search query."}}, {}),  # query-specific
+    requests.ConnectionError("connection reset"),
+])
+def test_subject_search_failure_still_runs_the_sender_search(graph, failure):
+    graph.subject = failure
+    graph.sender = (200, {"value": [PHISH]}, {})
+
+    result = run_hunt()
+
+    assert graph.calls[:2] == ["subject", "sender"]
+    assert [m["match_type"] for m in result["matches"]] == ["sender_exact"]
+    assert result["mailboxes_searched"] == 0  # the subject search did not complete
+    assert result["errors"][0]["error"].startswith("subject search failed: ")
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_mailbox_wide_failure_skips_the_sender_search(graph, status):
+    graph.subject = (status, {"error": {"code": "Denied"}}, {})
+    graph.sender = (200, {"value": [PHISH]}, {})
+
+    result = run_hunt()
+
+    assert graph.calls == ["subject"]
+    assert len(result["errors"]) == 1

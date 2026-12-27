@@ -19,6 +19,14 @@ class HuntTimeout(Exception):
     """The org-wide hunt used up its time budget."""
 
 
+class MailboxUnavailable(RuntimeError):
+    """A mailbox search failed for the whole mailbox (access denied, not found, or still throttled), not just one query."""
+
+
+# search statuses that mean no query against this mailbox will succeed
+MAILBOX_WIDE_STATUSES = {401, 403, 404}
+
+
 # raise HuntTimeout once the hunt's deadline (a time.monotonic() value) has passed
 def _check_deadline(deadline: Optional[float]) -> None:
     if deadline is not None and time.monotonic() >= deadline:
@@ -213,12 +221,13 @@ def _search_mailbox_candidates_aqs(
 
     if status == 429:
         if _attempt >= MAX_THROTTLE_RETRIES:
-            raise RuntimeError(f"Graph search throttled (429) after {MAX_THROTTLE_RETRIES} retries")
+            raise MailboxUnavailable(f"Graph search throttled (429) after {MAX_THROTTLE_RETRIES} retries")
         _sleep_backoff(hdrs, deadline)
         return _search_mailbox_candidates_aqs(token, mailbox, aqs_query, top=top, _attempt=_attempt + 1, deadline=deadline)
 
     if status != 200:
-        raise RuntimeError(f"HTTP {status}: {_graph_error_brief(data)[:300]}")
+        error = MailboxUnavailable if status in MAILBOX_WIDE_STATUSES else RuntimeError
+        raise error(f"HTTP {status}: {_graph_error_brief(data)[:300]}")
 
     return data.get("value", []) or []
 
@@ -287,6 +296,8 @@ def hunt_similar_emails_orgwide(
     def out_of_time() -> bool:
         return time.monotonic() >= deadline
 
+    unavailable: set = set()  # mailboxes whose searches fail as a whole; their remaining searches are skipped
+
     # run one mailbox search; None means it did not finish: the hunt ran out of time, or the search failed
     # (recorded in errors). Either way the caller keeps the candidates it already has.
     def search(mbx: str, query: str, label: str) -> Optional[List[Dict[str, Any]]]:
@@ -297,6 +308,8 @@ def hunt_similar_emails_orgwide(
             timed_out = True
             return None
         except Exception as e:
+            if isinstance(e, MailboxUnavailable):
+                unavailable.add(mbx)
             errors.append({"mailbox": mbx, "error": f"{label} search failed: {e}"})
             found = None
         timed_out = timed_out or out_of_time()  # a late response is still used, but nothing new is started
@@ -348,7 +361,8 @@ def hunt_similar_emails_orgwide(
                     candidate_map[mid]["reasons"].add("subject_exact")
 
             if q_sender_exact:
-                r2 = None if (timed_out or incomplete) else search(mbx, q_sender_exact, "sender")
+                # a query-specific failure (such as HTTP 400) on the subject search doesn't stop the sender search
+                r2 = None if (timed_out or mbx in unavailable) else search(mbx, q_sender_exact, "sender")
                 incomplete = incomplete or r2 is None
                 r2 = r2 or []
                 stats["sender_exact_hits"] = len(r2)
