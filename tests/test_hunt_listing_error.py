@@ -1,6 +1,7 @@
 # tests/test_hunt_listing_error.py
 # If the hunt can't list the tenant's users, the Affected Users report must say so instead of reading as an all-clear.
 import pytest
+import requests
 
 import hunting.similar_email_hunt as hunt
 
@@ -11,7 +12,8 @@ THROTTLED = (429, {"error": {"code": "TooManyRequests"}}, {"Retry-After": "1"})
 
 @pytest.fixture
 def graph(monkeypatch):
-    """Fake hunt._graph_get. Set .users to the response for /users; mailbox searches find nothing."""
+    """Fake hunt._graph_get. Set .users to the response for /users (or a function of the URL that may raise);
+    mailbox searches find nothing."""
     class FakeGraph:
         users = None
 
@@ -44,7 +46,9 @@ def test_failed_user_listing_is_shown_in_the_report(graph):
 
     text = hunt.format_affected_users(run_hunt())
 
-    assert "User Listing Error    : Authorization_RequestDenied: Insufficient privileges" in text
+    assert "User Listing Error    : HTTP 403: Authorization_RequestDenied: Insufficient privileges" in text
+    assert "Affected Users: unknown (not every mailbox was searched)" in text
+    assert "Affected Users: none" not in text
 
 
 def test_partial_user_listing_is_shown_in_the_report(graph):
@@ -61,4 +65,58 @@ def test_partial_user_listing_is_shown_in_the_report(graph):
 def test_successful_user_listing_adds_no_error_line(graph):
     graph.users = (200, {"value": [{"userPrincipalName": "a@example.test"}]}, {})
 
-    assert "User Listing Error" not in hunt.format_affected_users(run_hunt())
+    text = hunt.format_affected_users(run_hunt())
+
+    assert "User Listing Error" not in text
+    assert "Affected Users: none" in text
+
+
+FIRST_PAGE = (200, {"value": [{"userPrincipalName": "a@example.test"}],
+                    "@odata.nextLink": "https://graph.microsoft.com/v1.0/users?page=2"}, {})
+
+
+@pytest.mark.parametrize("failure", [requests.ConnectionError("connection reset"), requests.ReadTimeout("read timed out")])
+def test_request_failure_while_listing_is_reported_and_keeps_users_found(graph, failure):
+    def users(url):
+        if url.endswith("/users"):
+            return FIRST_PAGE
+        raise failure
+
+    graph.users = users
+
+    result = run_hunt()  # must not raise: an exception here would stop the ticket from being created
+
+    assert result["targets_count"] == 1
+    assert f"request failed ({type(failure).__name__}); user list is incomplete" in hunt.format_affected_users(result)
+
+
+def test_server_error_after_first_page_keeps_users_found(graph):
+    graph.users = lambda url: FIRST_PAGE if url.endswith("/users") else (503, {"error": {"code": "ServiceUnavailable"}}, {})
+
+    result = run_hunt()
+
+    assert result["targets_count"] == 1
+    assert "User Listing Error    : HTTP 503: ServiceUnavailable" in hunt.format_affected_users(result)
+
+
+@pytest.mark.parametrize("body", [
+    {"raw": "<html>gateway error</html>"},  # what _graph_get returns when a 200 body is not JSON
+    {"unexpected": True},                    # JSON without a user list
+    [{"userPrincipalName": "a@example.test"}],  # a JSON array instead of an object
+    {"value": "not a list"},
+])
+def test_malformed_200_response_is_reported(graph, body):
+    graph.users = (200, body, {})
+
+    text = hunt.format_affected_users(run_hunt())
+
+    assert "User Listing Error    : HTTP 200 without a user list in the response" in text
+    assert "Affected Users: unknown" in text
+
+
+def test_long_error_body_is_truncated_in_the_report(graph):
+    graph.users = (502, {"raw": "x" * 8000}, {})
+
+    line = next(l for l in hunt.format_affected_users(run_hunt()).splitlines() if l.startswith("User Listing Error"))
+
+    assert len(line) < 400

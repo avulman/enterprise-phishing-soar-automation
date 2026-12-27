@@ -122,6 +122,9 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
         except HuntTimeout:
             diag["error"] = "hunt timed out while listing users; user list is incomplete"
             break
+        except requests.RequestException as e:
+            diag["error"] = f"request failed ({type(e).__name__}); user list is incomplete"
+            break
         params = None
         diag["status"] = status
 
@@ -135,14 +138,20 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
             continue
 
         if status != 200:
-            diag["error"] = _graph_error_brief(data)
+            diag["error"] = f"HTTP {status}: {_graph_error_brief(data)[:300]}"  # keep users from earlier pages
             diag["notes"].append("enumeration_failed")
-            return [], diag
+            break
 
-        vals = data.get("value", []) or []
+        vals = data.get("value") if isinstance(data, dict) else None
+        if not isinstance(vals, list):
+            diag["error"] = "HTTP 200 without a user list in the response; user list is incomplete"
+            diag["notes"].append("enumeration_failed")
+            break
         diag["returned"] += len(vals)
 
         for u in vals:
+            if not isinstance(u, dict):
+                continue
             upn = (u.get("userPrincipalName") or "").strip().lower()
             if upn and "@" in upn:
                 if upn in _excluded_hunt_mailboxes():
@@ -460,7 +469,10 @@ def format_affected_users(hunt: Dict[str, Any]) -> str:
     lines.append("")
 
     if not matches:
-        lines.append("Affected Users: none")
+        if listing_error or hunt.get("timed_out"):  # some mailboxes were never searched
+            lines.append("Affected Users: unknown (not every mailbox was searched)")
+        else:
+            lines.append("Affected Users: none")
     else:
         lines.append("Affected Users:")
 
