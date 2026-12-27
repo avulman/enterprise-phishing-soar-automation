@@ -138,3 +138,12 @@ def test_malformed_user_record_is_reported_and_other_users_are_kept(graph, recor
     text = hunt.format_affected_users(result)
     assert "User Listing Error    : 1 user record(s) without a usable userPrincipalName" in text
     assert "Affected Users: unknown (hunt results incomplete)" in text
+
+
+def test_listing_with_only_malformed_records_is_not_reported_as_succeeded(graph):
+    graph.users = (200, {"value": [{"userPrincipalName": 5}, None]}, {})
+
+    diag = run_hunt()["enumeration_diag"]
+
+    assert "2 user record(s) without a usable userPrincipalName" in diag["error"]
+    assert "enumeration_succeeded_but_empty" not in diag["notes"]

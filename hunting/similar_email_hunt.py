@@ -167,7 +167,7 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
     if unusable and not diag["error"]:
         diag["error"] = f"{unusable} user record(s) without a usable userPrincipalName; user list is incomplete"
 
-    if not upns:
+    if not upns and not diag["error"]:
         diag["notes"].append("enumeration_succeeded_but_empty")
 
     return upns, diag
@@ -218,7 +218,7 @@ def _search_mailbox_candidates_aqs(
         return _search_mailbox_candidates_aqs(token, mailbox, aqs_query, top=top, _attempt=_attempt + 1, deadline=deadline)
 
     if status != 200:
-        return []
+        raise RuntimeError(f"HTTP {status}: {_graph_error_brief(data)[:300]}")
 
     return data.get("value", []) or []
 
@@ -287,14 +287,18 @@ def hunt_similar_emails_orgwide(
     def out_of_time() -> bool:
         return time.monotonic() >= deadline
 
-    # run one mailbox search; None means the hunt ran out of time before the search finished
-    def search(mbx: str, query: str) -> Optional[List[Dict[str, Any]]]:
+    # run one mailbox search; None means it did not finish: the hunt ran out of time, or the search failed
+    # (recorded in errors). Either way the caller keeps the candidates it already has.
+    def search(mbx: str, query: str, label: str) -> Optional[List[Dict[str, Any]]]:
         nonlocal timed_out
         try:
             found = _search_mailbox_candidates_aqs(token, mbx, query, top=candidates_per_mailbox, deadline=deadline)
         except HuntTimeout:
             timed_out = True
             return None
+        except Exception as e:
+            errors.append({"mailbox": mbx, "error": f"{label} search failed: {e}"})
+            found = None
         timed_out = timed_out or out_of_time()  # a late response is still used, but nothing new is started
         return found
 
@@ -322,10 +326,11 @@ def hunt_similar_emails_orgwide(
             candidate_map: Dict[str, Dict[str, Any]] = {}
 
             stats = {"mailbox": mbx, "subject_exact_hits": 0, "sender_exact_hits": 0}
-            incomplete = False  # a search was cut short by the deadline; candidates already found are still kept
+            incomplete = False  # a search was cut short or failed; candidates already found are still kept
+            headers_ok = True   # set False after a header fetch fails, so the rest skip IP correlation
 
             if q_subject_exact:
-                r1 = search(mbx, q_subject_exact)
+                r1 = search(mbx, q_subject_exact, "subject")
                 incomplete = incomplete or r1 is None
                 r1 = r1 or []
                 stats["subject_exact_hits"] = len(r1)
@@ -343,7 +348,7 @@ def hunt_similar_emails_orgwide(
                     candidate_map[mid]["reasons"].add("subject_exact")
 
             if q_sender_exact:
-                r2 = None if timed_out else search(mbx, q_sender_exact)
+                r2 = None if (timed_out or incomplete) else search(mbx, q_sender_exact, "sender")
                 incomplete = incomplete or r2 is None
                 r2 = r2 or []
                 stats["sender_exact_hits"] = len(r2)
@@ -374,11 +379,14 @@ def hunt_similar_emails_orgwide(
 
                 sender_ip_matches: List[str] = []
                 full = None
-                if not timed_out:
+                if headers_ok and not timed_out:
                     try:
                         full = _fetch_headers_for_message(token, mbx, mid, deadline=deadline)
                     except HuntTimeout:
                         timed_out = True  # this and the remaining matches are kept without IP correlation
+                    except Exception as e:
+                        headers_ok = False
+                        errors.append({"mailbox": mbx, "error": f"header fetch failed: {e}; matches kept without IP correlation"})
                     timed_out = timed_out or out_of_time()
                 if full:
                     findings = analyze_headers(full.get("internetMessageHeaders") or [])
@@ -474,7 +482,7 @@ def format_affected_users(hunt: Dict[str, Any]) -> str:
     lines.append("")
 
     if not matches:
-        if listing_error or hunt.get("timed_out"):  # the hunt did not finish, so "none" would be an unsupported all-clear
+        if listing_error or hunt.get("timed_out") or hunt.get("errors"):  # "none" would be an unsupported all-clear
             lines.append("Affected Users: unknown (hunt results incomplete)")
         else:
             lines.append("Affected Users: none")
