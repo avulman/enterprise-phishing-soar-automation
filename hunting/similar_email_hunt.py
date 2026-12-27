@@ -19,6 +19,14 @@ class HuntTimeout(Exception):
     """The org-wide hunt used up its time budget."""
 
 
+class MailboxUnavailable(RuntimeError):
+    """A mailbox search failed for the whole mailbox (access denied, not found, or still throttled), not just one query."""
+
+
+# search statuses that mean no query against this mailbox will succeed
+MAILBOX_WIDE_STATUSES = {401, 403, 404}
+
+
 # raise HuntTimeout once the hunt's deadline (a time.monotonic() value) has passed
 def _check_deadline(deadline: Optional[float]) -> None:
     if deadline is not None and time.monotonic() >= deadline:
@@ -58,7 +66,7 @@ def _graph_get(
     try:
         r = requests.get(url, headers=headers, params=params, timeout=timeout)
     except requests.Timeout as e:
-        if timeout < REQUEST_TIMEOUT:
+        if deadline is not None and time.monotonic() >= deadline:
             raise HuntTimeout("hunt time budget exhausted during a Graph request") from e
         raise
 
@@ -113,6 +121,7 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
 
     upns: List[str] = []
     throttled = 0
+    unusable = 0  # user records without a usable userPrincipalName
     while url and len(upns) < max_users:
         if deadline is not None and time.monotonic() >= deadline:
             diag["error"] = "hunt timed out while listing users; user list is incomplete"
@@ -121,6 +130,9 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
             status, data, hdrs = _graph_get(token, url, params=params, deadline=deadline)
         except HuntTimeout:
             diag["error"] = "hunt timed out while listing users; user list is incomplete"
+            break
+        except requests.RequestException as e:
+            diag["error"] = f"request failed ({type(e).__name__}); user list is incomplete"
             break
         params = None
         diag["status"] = status
@@ -135,25 +147,35 @@ def list_users_upns(token: str, max_users: int = 500, deadline: Optional[float] 
             continue
 
         if status != 200:
-            diag["error"] = _graph_error_brief(data)
+            diag["error"] = f"HTTP {status}: {_graph_error_brief(data)[:300]}"  # keep users from earlier pages
             diag["notes"].append("enumeration_failed")
-            return [], diag
+            break
 
-        vals = data.get("value", []) or []
+        vals = data.get("value") if isinstance(data, dict) else None
+        if not isinstance(vals, list):
+            diag["error"] = "HTTP 200 without a user list in the response; user list is incomplete"
+            diag["notes"].append("enumeration_failed")
+            break
         diag["returned"] += len(vals)
 
         for u in vals:
-            upn = (u.get("userPrincipalName") or "").strip().lower()
-            if upn and "@" in upn:
-                if upn in _excluded_hunt_mailboxes():
-                    continue
-                upns.append(upn)
-                if len(upns) >= max_users:
-                    break
+            upn = u.get("userPrincipalName") if isinstance(u, dict) else None
+            upn = upn.strip().lower() if isinstance(upn, str) else ""
+            if "@" not in upn:
+                unusable += 1
+                continue
+            if upn in _excluded_hunt_mailboxes():
+                continue
+            upns.append(upn)
+            if len(upns) >= max_users:
+                break
 
         url = data.get("@odata.nextLink")
 
-    if not upns:
+    if unusable and not diag["error"]:
+        diag["error"] = f"{unusable} user record(s) without a usable userPrincipalName; user list is incomplete"
+
+    if not upns and not diag["error"]:
         diag["notes"].append("enumeration_succeeded_but_empty")
 
     return upns, diag
@@ -199,12 +221,13 @@ def _search_mailbox_candidates_aqs(
 
     if status == 429:
         if _attempt >= MAX_THROTTLE_RETRIES:
-            raise RuntimeError(f"Graph search throttled (429) after {MAX_THROTTLE_RETRIES} retries")
+            raise MailboxUnavailable(f"Graph search throttled (429) after {MAX_THROTTLE_RETRIES} retries")
         _sleep_backoff(hdrs, deadline)
         return _search_mailbox_candidates_aqs(token, mailbox, aqs_query, top=top, _attempt=_attempt + 1, deadline=deadline)
 
     if status != 200:
-        return []
+        error = MailboxUnavailable if status in MAILBOX_WIDE_STATUSES else RuntimeError
+        raise error(f"HTTP {status}: {_graph_error_brief(data)[:300]}")
 
     return data.get("value", []) or []
 
@@ -273,14 +296,22 @@ def hunt_similar_emails_orgwide(
     def out_of_time() -> bool:
         return time.monotonic() >= deadline
 
-    # run one mailbox search; None means the hunt ran out of time before the search finished
-    def search(mbx: str, query: str) -> Optional[List[Dict[str, Any]]]:
+    unavailable: set = set()  # mailboxes whose searches fail as a whole; their remaining searches are skipped
+
+    # run one mailbox search; None means it did not finish: the hunt ran out of time, or the search failed
+    # (recorded in errors). Either way the caller keeps the candidates it already has.
+    def search(mbx: str, query: str, label: str) -> Optional[List[Dict[str, Any]]]:
         nonlocal timed_out
         try:
             found = _search_mailbox_candidates_aqs(token, mbx, query, top=candidates_per_mailbox, deadline=deadline)
         except HuntTimeout:
             timed_out = True
             return None
+        except Exception as e:
+            if isinstance(e, MailboxUnavailable):
+                unavailable.add(mbx)
+            errors.append({"mailbox": mbx, "error": f"{label} search failed: {e}"})
+            found = None
         timed_out = timed_out or out_of_time()  # a late response is still used, but nothing new is started
         return found
 
@@ -308,10 +339,11 @@ def hunt_similar_emails_orgwide(
             candidate_map: Dict[str, Dict[str, Any]] = {}
 
             stats = {"mailbox": mbx, "subject_exact_hits": 0, "sender_exact_hits": 0}
-            incomplete = False  # a search was cut short by the deadline; candidates already found are still kept
+            incomplete = False  # a search was cut short or failed; candidates already found are still kept
+            headers_ok = True   # set False after a header fetch fails, so the rest skip IP correlation
 
             if q_subject_exact:
-                r1 = search(mbx, q_subject_exact)
+                r1 = search(mbx, q_subject_exact, "subject")
                 incomplete = incomplete or r1 is None
                 r1 = r1 or []
                 stats["subject_exact_hits"] = len(r1)
@@ -329,7 +361,8 @@ def hunt_similar_emails_orgwide(
                     candidate_map[mid]["reasons"].add("subject_exact")
 
             if q_sender_exact:
-                r2 = None if timed_out else search(mbx, q_sender_exact)
+                # a query-specific failure (such as HTTP 400) on the subject search doesn't stop the sender search
+                r2 = None if (timed_out or mbx in unavailable) else search(mbx, q_sender_exact, "sender")
                 incomplete = incomplete or r2 is None
                 r2 = r2 or []
                 stats["sender_exact_hits"] = len(r2)
@@ -360,11 +393,14 @@ def hunt_similar_emails_orgwide(
 
                 sender_ip_matches: List[str] = []
                 full = None
-                if not timed_out:
+                if headers_ok and not timed_out:
                     try:
                         full = _fetch_headers_for_message(token, mbx, mid, deadline=deadline)
                     except HuntTimeout:
                         timed_out = True  # this and the remaining matches are kept without IP correlation
+                    except Exception as e:
+                        headers_ok = False
+                        errors.append({"mailbox": mbx, "error": f"header fetch failed: {e}; matches kept without IP correlation"})
                     timed_out = timed_out or out_of_time()
                 if full:
                     findings = analyze_headers(full.get("internetMessageHeaders") or [])
@@ -441,6 +477,9 @@ def format_affected_users(hunt: Dict[str, Any]) -> str:
     lines.append(f"Org Hunt Finished(UTC): {hunt.get('finished')}")
     lines.append(f"Targets Mode          : {hunt.get('targets_mode')}")
     lines.append(f"Targets Count         : {hunt.get('targets_count')}")
+    listing_error = (hunt.get("enumeration_diag") or {}).get("error")
+    if listing_error:  # mailboxes were missed, so "none" below does not mean nobody else received it
+        lines.append(f"User Listing Error    : {listing_error}")
     lines.append(f"Search Sender         : {((hunt.get('search') or {}).get('sender_email'))}")
     lines.append(f"Search Subject        : {((hunt.get('search') or {}).get('subject'))}")
     lines.append(f"Matches Found         : {hunt.get('matches_count')}")
@@ -457,7 +496,10 @@ def format_affected_users(hunt: Dict[str, Any]) -> str:
     lines.append("")
 
     if not matches:
-        lines.append("Affected Users: none")
+        if listing_error or hunt.get("timed_out") or hunt.get("errors"):  # "none" would be an unsupported all-clear
+            lines.append("Affected Users: unknown (hunt results incomplete)")
+        else:
+            lines.append("Affected Users: none")
     else:
         lines.append("Affected Users:")
 
